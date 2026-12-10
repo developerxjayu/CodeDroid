@@ -1,0 +1,66 @@
+"""Git tools (thin wrappers over the git CLI)."""
+from __future__ import annotations
+
+import shlex
+import shutil
+
+from .base import Tool, ToolContext, ToolError
+from .terminal import run_process
+
+
+def _git(ctx: ToolContext, args: str, timeout: int = 60) -> str:
+    if not shutil.which("git"):
+        raise ToolError("git is not installed. In Termux: pkg install git")
+    code, out, timed_out = run_process(f"git {args}", ctx.root, timeout)
+    if timed_out:
+        raise ToolError("git command timed out.")
+    if code != 0:
+        raise ToolError(out.strip() or f"git exited with {code}")
+    return out.strip() or "(no output)"
+
+
+def git_init(ctx, a):
+    return _git(ctx, "init")
+
+
+def git_status(ctx, a):
+    return _git(ctx, "status --short --branch")
+
+
+def git_diff(ctx, a):
+    target = f" -- {shlex.quote(a['path'])}" if a.get("path") else ""
+    staged = " --staged" if a.get("staged") else ""
+    return _git(ctx, f"diff{staged}{target}")
+
+
+def git_log(ctx, a):
+    n = min(int(a.get("count", 10)), 50)
+    return _git(ctx, f"log --oneline --decorate -n {n}")
+
+
+def git_commit(ctx, a):
+    msg = str(a["message"]).strip()
+    if not msg:
+        raise ToolError("Commit message required.")
+    if not ctx.ask("edit", f"git commit -m {msg!r} (stages all changes)", _git(ctx, "status --short")):
+        raise ToolError("User declined the commit.")
+    _git(ctx, "add -A")
+    return _git(ctx, f"-c user.name=CodeDroid -c user.email=codedroid@localhost commit -m {shlex.quote(msg)}")
+
+
+def git_branch(ctx, a):
+    name = a.get("name")
+    if not name:
+        return _git(ctx, "branch --list")
+    return _git(ctx, f"checkout -b {shlex.quote(name)}")
+
+
+TOOLS = [
+    Tool("git_init", "Initialise a git repository.", {}, git_init, "git"),
+    Tool("git_status", "Show git status.", {}, git_status, "git"),
+    Tool("git_diff", "Show git diff.", {"path": "str, optional", "staged": "bool, optional"}, git_diff, "git"),
+    Tool("git_log", "Show recent commits.", {"count": "int, optional"}, git_log, "git"),
+    Tool("git_commit", "Stage everything and commit (asks the user).", {"message": "str"}, git_commit, "git"),
+    Tool("git_branch", "List branches, or create+switch to a new one when name is given.",
+         {"name": "str, optional"}, git_branch, "git"),
+]
