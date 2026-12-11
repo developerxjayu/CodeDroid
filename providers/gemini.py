@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Iterator
 
-from .base import Message, Provider, ProviderError
+from .base import Message, Provider, ProviderError, Reasoning
 
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
@@ -69,14 +70,36 @@ class GeminiProvider(Provider):
         system = {"parts": [{"text": "\n\n".join(system_parts)}]} if system_parts else None
         return system, contents
 
-    def _payload(self, messages, temperature, max_tokens) -> dict:
+    @staticmethod
+    def supports_thoughts(model: str) -> bool:
+        """Only the 2.5+/3 families accept thinkingConfig; others reject the field."""
+        return bool(re.search(r"gemini-(2\.5|[3-9])", model))
+
+    def _payload(self, messages, temperature, max_tokens, model: str = "") -> dict:
         system, contents = self.convert_messages(messages)
         p: dict = {"contents": contents,
                    "generationConfig": {"temperature": temperature,
                                         "maxOutputTokens": max_tokens or 8192}}
+        if self.supports_thoughts(model):
+            p["generationConfig"]["thinkingConfig"] = {"includeThoughts": True}
         if system:
             p["systemInstruction"] = system
         return p
+
+    @staticmethod
+    def _extract_parts(obj: dict) -> list[tuple[bool, str]]:
+        """[(is_thought, text)] for one response object."""
+        if "error" in obj:
+            err = obj["error"]
+            raise ProviderError(f"Gemini error: {err.get('message') if isinstance(err, dict) else err}")
+        cands = obj.get("candidates") or []
+        if not cands:
+            fb = obj.get("promptFeedback", {})
+            if fb.get("blockReason"):
+                raise ProviderError(f"Gemini blocked the prompt: {fb['blockReason']}")
+            return []
+        parts = (cands[0].get("content") or {}).get("parts") or []
+        return [(bool(p.get("thought")), p.get("text", "")) for p in parts if p.get("text")]
 
     @staticmethod
     def _extract_text(obj: dict) -> str:
@@ -95,7 +118,7 @@ class GeminiProvider(Provider):
     def _complete_request(self, messages, model, temperature, max_tokens) -> str:
         url = f"{self.base_url}/{self._model_path(model)}:generateContent"
         resp = self.http.post(url, headers=self._headers(),
-                              json=self._payload(messages, temperature, max_tokens), timeout=self.timeout)
+                              json=self._payload(messages, temperature, max_tokens, model), timeout=self.timeout)
         self.check_response(resp)
         try:
             return self._extract_text(resp.json())
@@ -105,7 +128,7 @@ class GeminiProvider(Provider):
     def _stream_request(self, messages, model, temperature, max_tokens) -> Iterator[str]:
         url = f"{self.base_url}/{self._model_path(model)}:streamGenerateContent"
         resp = self.http.post(url, headers=self._headers(), params={"alt": "sse"},
-                              json=self._payload(messages, temperature, max_tokens),
+                              json=self._payload(messages, temperature, max_tokens, model),
                               timeout=self.timeout, stream=True)
         try:
             self.check_response(resp)
@@ -119,8 +142,7 @@ class GeminiProvider(Provider):
                     obj = json.loads(data)
                 except ValueError:
                     continue
-                text = self._extract_text(obj)
-                if text:
-                    yield text
+                for is_thought, text in self._extract_parts(obj):
+                    yield Reasoning(text) if is_thought else text
         finally:
             resp.close()

@@ -10,6 +10,10 @@ import requests
 Message = dict  # {"role": "system"|"user"|"assistant", "content": str}
 
 
+class Reasoning(str):
+    """A streamed chunk of the model's reasoning ("thinking"), as opposed to its answer."""
+
+
 class ProviderError(Exception):
     """Generic provider failure."""
 
@@ -65,8 +69,13 @@ class Provider(ABC):
 
     def chat(self, messages: list[Message], model: str, stream: bool = True,
              on_token: Callable[[str], None] | None = None,
-             temperature: float = 0.2, max_tokens: int | None = None) -> str:
-        """Send a chat request, retrying transient errors. Returns the full text."""
+             temperature: float = 0.2, max_tokens: int | None = None,
+             on_reasoning: Callable[[str], None] | None = None) -> str:
+        """Send a chat request, retrying transient errors. Returns the answer text only.
+
+        Reasoning chunks (if the model/provider streams them) go to `on_reasoning` and are
+        never part of the returned text.
+        """
         self.require_key()
         last: Exception | None = None
         for attempt in range(self.max_retries + 1):
@@ -75,11 +84,16 @@ class Provider(ABC):
                 if stream:
                     parts: list[str] = []
                     for chunk in self._stream_request(messages, model, temperature, max_tokens):
-                        if chunk:
-                            emitted = True
-                            parts.append(chunk)
-                            if on_token:
-                                on_token(chunk)
+                        if not chunk:
+                            continue
+                        emitted = True
+                        if isinstance(chunk, Reasoning):
+                            if on_reasoning:
+                                on_reasoning(str(chunk))
+                            continue
+                        parts.append(chunk)
+                        if on_token:
+                            on_token(chunk)
                     return "".join(parts)
                 text = self._complete_request(messages, model, temperature, max_tokens)
                 if on_token and text:

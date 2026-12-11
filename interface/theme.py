@@ -55,6 +55,18 @@ def gradient(text: str, colors=(CYAN, BLUE, MAGENTA)) -> Text:
     return out
 
 
+# Each screen gets its own accent colour and frame so menus never look alike.
+SECTIONS = {
+    "main": {"accent": CYAN, "title": "MAIN MENU", "box": "DOUBLE"},
+    "project": {"accent": MAGENTA, "title": "PROJECT MANAGER", "box": "HEAVY"},
+    "settings": {"accent": BLUE, "title": "SETTINGS", "box": "ROUNDED"},
+    "history": {"accent": "#9d7bff", "title": "HISTORY", "box": "SQUARE"},
+    "process": {"accent": "#ff9f43", "title": "BACKGROUND PROCESSES", "box": "HEAVY"},
+    "danger": {"accent": RED, "title": "HARD RESET", "box": "HEAVY"},
+    "pick": {"accent": CYAN, "title": "", "box": "ROUNDED"},
+    "chat": {"accent": MAGENTA, "title": "SESSION", "box": "ROUNDED"},
+}
+
 PT_STYLE = {
     "prompt": f"bold {MAGENTA}",
     "title": f"bold {CYAN}",

@@ -55,6 +55,28 @@ def write_file(ctx: ToolContext, a: dict) -> str:
     return f"Wrote {ctx.rel(full)} ({len(content.splitlines())} lines){note}"
 
 
+def append_file(ctx: ToolContext, a: dict) -> str:
+    """Add text to the end of a file (creating it if needed). Used to write big files in parts."""
+    full = ctx.resolve(a["path"])
+    content = a["content"]
+    if not isinstance(content, str):
+        raise ToolError("'content' must be a string.")
+    if full.is_dir():
+        raise ToolError(f"{a['path']} is a directory.")
+    full.parent.mkdir(parents=True, exist_ok=True)
+    existing = _read_text(full) if full.exists() else ""
+    sep = "" if (not existing or existing.endswith("\n") or content.startswith("\n")) else "\n"
+    if existing and not ctx.ask("edit", f"Append {len(content.splitlines())} line(s) to {ctx.rel(full)}",
+                                make_diff(existing, existing + sep + content, ctx.rel(full))):
+        raise ToolError("User declined the file change.")
+    if existing:
+        ctx.backup(full)
+    with open(full, "a", encoding="utf-8") as fh:
+        fh.write(sep + content)
+    total = len((existing + sep + content).splitlines())
+    return f"Appended to {ctx.rel(full)} (now {total} lines)"
+
+
 def edit_file(ctx: ToolContext, a: dict) -> str:
     full = ctx.resolve(a["path"])
     if not full.is_file():
@@ -178,6 +200,8 @@ TOOLS = [
          {"path": "str", "start_line": "int, optional", "end_line": "int, optional"}, read_file, "files"),
     Tool("write_file", "Create or fully overwrite a file (shows diff + backup when overwriting).",
          {"path": "str", "content": "str"}, write_file, "files"),
+    Tool("append_file", "Append text to the end of a file (creates it if missing). Use to write large files in several parts.",
+         {"path": "str", "content": "str"}, append_file, "files"),
     Tool("edit_file", "Replace exact text in a file. Preferred for small changes.",
          {"path": "str", "old": "str exact text", "new": "str", "replace_all": "bool, optional"}, edit_file, "files"),
     Tool("list_dir", "List directory contents.", {"path": "str, default '.'", "depth": "int 1-4, optional"},

@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from typing import Iterator
 
-from .base import Message, Provider, ProviderError
+from .base import Message, Provider, ProviderError, Reasoning
 
 NVIDIA_BASE = "https://integrate.api.nvidia.com/v1"
 
@@ -80,7 +80,11 @@ class NvidiaProvider(Provider):
                     err = obj["error"]
                     raise ProviderError(f"Stream error: {err.get('message') if isinstance(err, dict) else err}")
                 for choice in obj.get("choices", []):
-                    text = (choice.get("delta") or {}).get("content")
+                    delta = choice.get("delta") or {}
+                    think = delta.get("reasoning_content") or delta.get("reasoning")
+                    if think:
+                        yield Reasoning(think)
+                    text = delta.get("content")
                     if text:
                         yield text
         finally:

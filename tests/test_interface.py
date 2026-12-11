@@ -32,7 +32,7 @@ class ScriptedUI(UI):
             raise AssertionError(f"script exhausted at {what}")
         return self.answers.pop(0)
 
-    def select(self, title, options, default=0, cancel_value=None, footer=""):
+    def select(self, title, options, default=0, cancel_value=None, footer="", **kw):
         self.log.append(title)
         ans = self._pop(f"select {title!r}")
         labels = [o[0] if isinstance(o, tuple) else o for o in options]
@@ -185,11 +185,11 @@ def test_7_project_manager_every_option(make_app, db, tmp_path):
     db.create_project("pm", str(root), "managed")
     app, ui = make_app([6, "CANCEL", EXIT, True])                       # Esc leaves the manager
     run_menu(app)
-    app, ui = make_app([6, 0, "Back", EXIT, True])                      # project-bound action w/o project
+    app, ui = make_app([6, 0, "CANCEL", EXIT, True])                      # project-bound action w/o project
     run_menu(app)
     assert "Open a project first" in ui.text()
-    app, ui = make_app([6, "Project info", "List all", "Plan & task", "Git status", "Run tests",
-                        "Rename", "pm-renamed", "Back", EXIT, True])
+    app, ui = make_app([6, "Project info", "All projects", "Plan & task", "Git status", "Run tests",
+                        "Rename", "pm-renamed", "CANCEL", EXIT, True])
     app.project = db.get_project("pm")
     run_menu(app)
     out = ui.text()
@@ -203,16 +203,16 @@ def test_7_project_manager_remove_and_delete_files(make_app, db, tmp_path):
     root.mkdir()
     (root / "f.txt").write_text("data")
     db.create_project("gone", str(root))
-    app, ui = make_app([6, "Remove project", True, "Back", EXIT, True])
+    app, ui = make_app([6, "Remove from list", True, "CANCEL", EXIT, True])
     app.project = db.get_project("gone")
     run_menu(app)
     assert db.get_project("gone") is None and root.exists()            # record only
     db.create_project("gone2", str(root))
-    app, ui = make_app([6, "Delete project files", True, "WRONG", "Back", EXIT, True])
+    app, ui = make_app([6, "Delete project files", True, "WRONG", "CANCEL", EXIT, True])
     app.project = db.get_project("gone2")
     run_menu(app)
     assert root.exists() and "Nothing deleted" in ui.text()            # name mismatch protects
-    app, ui = make_app([6, "Delete project files", True, "gone2", "Back", EXIT, True])
+    app, ui = make_app([6, "Delete project files", True, "gone2", "CANCEL", EXIT, True])
     app.project = db.get_project("gone2")
     run_menu(app)
     assert not root.exists() and db.get_project("gone2") is None
@@ -242,27 +242,31 @@ def test_8_history_resume_view_delete(make_app, db, tmp_path):
     lines = iter(["/menu"])
     app._read_input = lambda session: next(lines)
     run_menu(app)
-    assert "Resumed session" in ui.text() and "earlier request" in ui.text()
+    assert "Resumed" in ui.text() and "earlier request" in ui.text()
     assert app.project["name"] == "h"
 
 
 def test_9_settings_every_kind_and_api_keys(make_app, db):
     app, ui = make_app([
-        8, "agent.auto_approve", "edits", "agent.max_steps", "40", "agent.max_steps", "9999", "ui.animations", "off",
-        "API keys", "NVIDIA_API_KEY", "nvapi-supersecret-9999", "Back", "Back", EXIT, True])
+        8, "Auto-approve", "edits", "Max steps", "40", "Max steps", "unlimited", "Max steps", "abc",
+        "Max steps", "10000000000000000", "Animations", "off",
+        "API keys", "NVIDIA_API_KEY", "nvapi-supersecret-9999", "CANCEL", "CANCEL", EXIT, True])
     run_menu(app)
     assert app.settings.get("agent.auto_approve") == "edits"
-    assert app.settings.get("agent.max_steps") == "40"            # out-of-range 9999 rejected
+    assert app.settings.get("agent.max_steps") == "10000000000000000"   # huge limits accepted
     assert app.settings.get("ui.animations") == "off"
     out = ui.text()
-    assert "between 1 and 100" in out and "supersecret" not in out
+    assert "whole number" in out and "supersecret" not in out
     import os
     assert os.environ["NVIDIA_API_KEY"] == "nvapi-supersecret-9999"
     assert "supersecret" not in " ".join(str(r) for r in db._all("SELECT * FROM preferences"))
-    app, ui = make_app([8, "Reset to defaults", True, "Back", EXIT, True])
+    app, ui = make_app([8, "Max steps", "unlimited", "CANCEL", EXIT, True])
+    run_menu(app)
+    assert app.settings.get("agent.max_steps") == "0"
+    app, ui = make_app([8, "Reset settings", True, "CANCEL", EXIT, True])
     app.settings.set("agent.max_steps", "5")
     run_menu(app)
-    assert app.settings.get("agent.max_steps") == "25"
+    assert app.settings.get("agent.max_steps") == "0"
 
 
 def test_10_help(make_app):
@@ -286,7 +290,7 @@ def test_1_new_session_runs_agent_end_to_end(make_app, db, tmp_path):
     run_menu(app)
     out = ui.text()
     assert (tmp_path / "projects" / "scratch" / "hi.py").read_text() == "print('hi')\n"
-    assert "Plan" in out and "write_file" in out and "Created and ran hi.py" in out and "finished" in out
+    assert "write_file" in out and "Created and ran hi.py" in out and "Done" in out
     s = db.list_sessions()[0]
     assert s["title"] == "make hi.py" and s["n_messages"] >= 4
 
@@ -356,9 +360,9 @@ def test_slash_project_variants(chat, db):
     assert "No project named" in ui.text()
     app.handle_command("/project bogus")
     assert "Usage" in ui.text()
-    ui.feed("Back")
+    ui.feed("CANCEL")
     app.handle_command("/project")                              # opens project manager
-    assert any("PROJECT MANAGER" in t for t in ui.log)
+    assert "Manage the current project" in ui.log
 
 
 def test_slash_search_test_git_tasks_history_settings(chat, db, monkeypatch):
@@ -377,10 +381,10 @@ def test_slash_search_test_git_tasks_history_settings(chat, db, monkeypatch):
     assert "step one" in ui.text()
     ui.feed("CANCEL")
     app.handle_command("/history")
-    assert "No conversations yet" in ui.text() or any("HISTORY" in t for t in ui.log)
-    ui.feed("Back")
+    assert "Conversations" in ui.log or "No conversations yet" in ui.text()
+    ui.feed("CANCEL")
     app.handle_command("/settings")
-    assert any(t == "SETTINGS" for t in ui.log)
+    assert "Settings" in ui.log
 
 
 def test_slash_navigation_results(chat):

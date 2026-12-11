@@ -1,8 +1,12 @@
 """Autonomous agent loop: plan -> act -> observe -> fix, with limits."""
 from __future__ import annotations
 
+import hashlib
+import json
 import platform
-from dataclasses import dataclass, field
+import re
+from collections import deque
+from dataclasses import dataclass
 from typing import Callable
 
 from database.db import Database
@@ -10,31 +14,42 @@ from providers.base import AuthError, ProviderError, RateLimitError
 from tools.base import ToolContext, ToolRegistry
 from tools.project import inspect_project
 
-from .executor import Executor, ToolCall, parse_tool_calls
+from .executor import Executor, is_truncated, parse_tool_calls, split_think, strip_tool_blocks
 from .memory import SessionMemory
 from .planner import Planner
 
 SYSTEM_PROMPT = """You are CodeDroid, an autonomous coding agent running inside Android Termux (no root).
-You work inside the project directory: {root}
+Project directory: {root}
 Environment: {env}
 
-You act by calling tools. To call a tool, output a fenced block exactly like:
+## Calling tools
+Put each tool call in its own fenced block containing ONE JSON object:
 
 ```tool
 {{"tool": "write_file", "args": {{"path": "app.py", "content": "print('hi')"}}}}
 ```
 
-Rules:
-- One or more tool blocks per reply are allowed; they run in order. After they run you will receive the real output.
-- Never invent tool output. Wait for results before claiming something worked.
+## Rules
+- Chatting: if the user only greets you, thanks you or asks a question, answer in plain text.
+  Do not use tools, do not call finish, and do not announce a plan for small talk.
+- Before you act, write 1-3 plain sentences (outside tool blocks) saying what you will do and why.
+- You may output several tool blocks in one reply; they run in order and you then receive the real output.
+  Never invent tool output. Never describe a result you have not seen.
+- Keep every tool call small: at most ~120 lines of file content per call. For a bigger file, create it with
+  write_file and add the remaining parts with append_file in further calls. A reply that is cut off by the
+  output limit runs nothing.
 - Inspect before editing (project_info, list_dir, read_file). Prefer edit_file for small changes.
-- After writing code, run it or its tests. If something fails, read the error, fix the cause and retry.
-- Only use toolchains that are installed (use check_toolchain). Termux packages install with `pkg install`.
-- Keep going until the task is complete, then call the finish tool with a short honest summary of what was done
-  and what was verified. If you are blocked, call finish and explain why.
-- Use JSON strings correctly: escape quotes and newlines (\\n) inside "content".
+- After writing code, run it or its tests. If something fails, read the error, fix the cause, retry.
+- run_command waits for the command to end and kills it at the timeout. For servers, bots or anything that keeps
+  running, use start_process / stop_process / restart_process / list_processes / process_logs instead.
+  If the user says "start/stop the X bot (or server)", call list_processes first, then start_process or stop_process.
+- Do the work now instead of ending a reply with "next I will ...". Do not stop until the whole task is done.
+- When everything is finished and verified, call finish with an honest summary of what was done and verified.
+  If you are blocked, call finish and explain why.
+- Use only installed toolchains (check_toolchain). Termux installs packages with `pkg install`.
+- Valid JSON only: escape quotes and newlines (\\n) inside "content".
 
-Task management tools (no side effects on disk):
+Pseudo-tools (no effect on disk):
 - task_done: {{"index": <1-based subtask number>}} marks a planned subtask complete.
 - finish: {{"summary": "..."}} ends the run.
 
@@ -45,13 +60,44 @@ Current plan:
 {plan}
 """
 
+ACTION_WORDS = {
+    "create", "build", "make", "write", "fix", "run", "install", "add", "edit", "delete", "remove", "implement",
+    "debug", "test", "deploy", "start", "stop", "restart", "generate", "refactor", "update", "change", "setup",
+    "set", "configure", "convert", "migrate", "rename", "move", "commit", "push", "clone", "download", "scrape",
+    "develop", "code", "design", "launch", "execute", "compile", "optimize", "improve", "upgrade", "open", "read",
+    "show", "list", "find", "search", "check", "analyze", "analyse", "review", "explain", "continue", "resume",
+}
+# These count as actions only when the message is longer than small talk.
+SOFT_ACTIONS = {"explain", "show", "list", "find", "search", "check", "open", "read", "review"}
+
+
+def is_conversational(text: str) -> bool:
+    """Heuristic: greetings / thanks / short plain questions that need no plan and no tools."""
+    t = text.strip().lower()
+    if not t:
+        return True
+    if "\n" in t or "```" in t or ("/" in t and len(t) > 40):
+        return False
+    words = re.findall(r"[a-z0-9']+", t)
+    hard = set(words) & (ACTION_WORDS - SOFT_ACTIONS)
+    if hard:
+        return False
+    if len(words) <= 6:
+        return not (set(words) & SOFT_ACTIONS) or t.endswith("?")
+    return t.endswith("?") and len(words) <= 18 and not (set(words) & SOFT_ACTIONS)
+
 
 @dataclass
 class AgentConfig:
-    max_steps: int = 25
+    max_steps: int = 0            # 0 = unlimited
     max_retries: int = 3          # consecutive failures tolerated before aborting
+    max_tokens: int = 8192        # per-reply output limit sent to the provider
     planning: bool = True
     stream: bool = True
+    detect_chat: bool = True      # skip planning for greetings / simple questions
+    max_nudges: int = 2           # times we push the model on when it stops without finishing
+    loop_warn: int = 4            # identical successful calls in a row before a warning
+    loop_abort: int = 8           # ... before giving up
 
 
 @dataclass
@@ -61,9 +107,17 @@ class RunResult:
     steps: int = 0
     tool_calls: int = 0
     failures: int = 0
+    shown: bool = False            # summary text was already displayed to the user as a reply
+    chat: bool = False             # handled as small talk / a plain question
+    tasks_done: int = 0
+    tasks_total: int = 0
 
 
 EventFn = Callable[[str, dict], None]
+
+
+def _short(text: str, n: int = 700) -> str:
+    return text if len(text) <= n else text[:n] + "\n...[cut]..."
 
 
 class Agent:
@@ -87,7 +141,8 @@ class Agent:
     # ------------------------------------------------------------ prompt
     def _system(self) -> str:
         tasks = self.db.list_tasks(self.session_id)
-        plan = "\n".join(f"{i}. [{t['status']}] {t['title']}" for i, t in enumerate(tasks, 1)) or "(no plan yet)"
+        plan = "\n".join(f"{i}. [{t['status']}] {t['title']}" for i, t in enumerate(tasks, 1)) \
+            or "(no plan: respond directly)"
         env = f"{platform.system()} {platform.machine()}, Python {platform.python_version()}"
         return SYSTEM_PROMPT.format(root=self.ctx.root, env=env, tools=self.registry.describe(), plan=plan)
 
@@ -100,17 +155,24 @@ class Agent:
         return f"Languages: {langs}\nKey files: {', '.join(info['key_files']) or 'none'}\n" + "\n".join(info["tree"][:40])
 
     # ------------------------------------------------------------ llm
-    def _call_llm(self) -> str:
+    def _call_llm(self) -> tuple[str, str]:
+        """One model call. Returns (visible_content, reasoning)."""
         messages = [{"role": "system", "content": self._system()}] + self.memory.context()
-        buf: list[str] = []
+        reasoning_parts: list[str] = []
 
         def on_token(t: str):
-            buf.append(t)
             self.emit("token", {"text": t})
 
-        text = self.provider.chat(messages, self.model, stream=self.config.stream, on_token=on_token)
-        self.emit("assistant_done", {"text": text})
-        return text
+        def on_reasoning(t: str):
+            reasoning_parts.append(t)
+            self.emit("reasoning", {"text": t})
+
+        text = self.provider.chat(messages, self.model, stream=self.config.stream, on_token=on_token,
+                                  on_reasoning=on_reasoning, max_tokens=self.config.max_tokens or None)
+        inline, content = split_think(text)
+        reasoning = "\n".join(p for p in ("".join(reasoning_parts).strip(), inline) if p)
+        self.emit("assistant_done", {"text": content, "reasoning": reasoning})
+        return content, reasoning
 
     # ------------------------------------------------------------ plan
     def make_plan(self, request: str) -> list[str]:
@@ -120,7 +182,7 @@ class Agent:
             self.emit("status", {"text": "Planning…"})
             try:
                 tasks = Planner(self.provider, self.model).plan(request, self._project_context())
-            except (AuthError,):
+            except AuthError:
                 raise
             except ProviderError as e:
                 self.emit("warning", {"text": f"Planning failed ({e}); continuing with a single task."})
@@ -136,47 +198,90 @@ class Agent:
             return True
         return False
 
+    def _counts(self) -> tuple[int, int]:
+        tasks = self.db.list_tasks(self.session_id)
+        return sum(1 for t in tasks if t["status"] == "done"), len(tasks)
+
+    def _result(self, status: str, summary: str, **kw) -> RunResult:
+        done, total = self._counts()
+        return RunResult(status, summary, tasks_done=done, tasks_total=total, **kw)
+
     # ------------------------------------------------------------ main loop
     def run(self, request: str) -> RunResult:
+        try:
+            return self._run(request)
+        except KeyboardInterrupt:
+            self.memory.add("user", "[The user cancelled the previous run before it finished.]")
+            return self._result("cancelled", "Cancelled by user.", steps=self.step)
+
+    def _run(self, request: str) -> RunResult:
         cfg = self.config
         self.memory.add("user", request)
         if not self.db.get_session(self.session_id)["title"]:
             self.db.set_session_title(self.session_id, request.strip().splitlines()[0])
-        try:
-            self.make_plan(request)
-        except ProviderError as e:
-            self.emit("error", {"text": str(e)})
-            return RunResult("error", str(e))
-        except KeyboardInterrupt:
-            return RunResult("cancelled", "Cancelled by user.")
 
-        failures_in_row = 0
-        total_failures = 0
-        tool_count = 0
-        last_failed_sig = None
-        same_fail_count = 0
-
-        for self.step in range(1, cfg.max_steps + 1):
-            self.emit("step", {"n": self.step, "max": cfg.max_steps})
+        chat_mode = cfg.detect_chat and is_conversational(request)
+        if chat_mode:
+            self.task_ids = self.db.replace_tasks(self.session_id, self.project_id, [])
+        else:
             try:
-                text = self._call_llm()
-            except KeyboardInterrupt:
-                return RunResult("cancelled", "Cancelled by user.", self.step - 1, tool_count, total_failures)
-            except RateLimitError as e:
-                self.emit("error", {"text": f"Rate limit persisted after retries: {e}"})
-                return RunResult("error", f"Rate limited: {e}", self.step, tool_count, total_failures)
+                self.make_plan(request)
             except ProviderError as e:
                 self.emit("error", {"text": str(e)})
-                return RunResult("error", str(e), self.step, tool_count, total_failures)
+                return self._result("error", str(e))
+
+        failures_in_row = total_failures = tool_count = nudges = trunc_in_row = 0
+        last_failed_sig = None
+        same_fail_count = 0
+        last_ok_sig = None
+        repeat_streak = 0
+        self.step = 0
+
+        while True:
+            self.step += 1
+            step = self.step
+            if cfg.max_steps and step > cfg.max_steps:
+                break
+            self.emit("step", {"n": step, "max": cfg.max_steps})
+            try:
+                text, _reasoning = self._call_llm()
+            except RateLimitError as e:
+                self.emit("error", {"text": f"Rate limit persisted after retries: {e}"})
+                return self._result("error", f"Rate limited: {e}", steps=step, tool_calls=tool_count,
+                                    failures=total_failures)
+            except ProviderError as e:
+                self.emit("error", {"text": str(e)})
+                return self._result("error", str(e), steps=step, tool_calls=tool_count, failures=total_failures)
 
             if not text.strip():
                 failures_in_row += 1
                 total_failures += 1
-                self.emit("warning", {"text": "Model returned an empty response."})
+                self.emit("warning", {"text": "The model returned an empty reply; asking it to continue."})
                 if failures_in_row > cfg.max_retries:
-                    return RunResult("aborted", "Model kept returning empty responses.", self.step, tool_count, total_failures)
-                self.memory.add("user", "Your last reply was empty. Continue the task or call finish.")
+                    return self._result("aborted", "The model kept returning empty replies.", steps=step,
+                                        tool_calls=tool_count, failures=total_failures)
+                self.memory.add("user", "Your last reply was empty. Continue the task, or call finish.")
                 continue
+
+            # ---- reply cut off by the output-token limit (unfinished ```tool block)
+            if is_truncated(text):
+                trunc_in_row += 1
+                failures_in_row += 1
+                total_failures += 1
+                self.memory.add("assistant", _short(text, 1500))
+                self.emit("warning", {"text": "The reply hit the output limit and was cut off — asking for smaller pieces."})
+                if trunc_in_row > cfg.max_retries:
+                    msg = ("Replies keep getting cut off by the output limit. Raise Settings → Max reply tokens, "
+                           "or use a model with a larger output limit.")
+                    self.emit("error", {"text": msg})
+                    return self._result("aborted", msg, steps=step, tool_calls=tool_count, failures=total_failures)
+                self.memory.add("user", (
+                    "Your reply was CUT OFF by the output limit in the middle of a tool call, so NOTHING was run. "
+                    "Redo it in smaller pieces: put at most ~100 lines of content in each tool call. For a large file, "
+                    "write_file the first part, then append_file the rest in separate calls (one per reply is fine). "
+                    "Do not repeat explanations; go straight to the tool call."))
+                continue
+            trunc_in_row = 0
 
             self.memory.add("assistant", text)
             calls, parse_errors = parse_tool_calls(text)
@@ -184,22 +289,33 @@ class Agent:
             if parse_errors and not calls:
                 failures_in_row += 1
                 total_failures += 1
-                msg = "Tool call could not be parsed:\n" + "\n".join(parse_errors) + \
-                      "\nUse a ```tool block containing valid JSON."
-                self.emit("warning", {"text": msg})
+                msg = ("Tool call could not be parsed:\n" + "\n".join(parse_errors) +
+                       "\nUse a ```tool block containing valid JSON (one object per block).")
+                self.emit("warning", {"text": "A tool call was malformed; asking the model to fix it."})
                 self.memory.add("user", msg)
                 if failures_in_row > cfg.max_retries:
-                    return RunResult("aborted", "Too many malformed tool calls.", self.step, tool_count, total_failures)
+                    return self._result("aborted", "Too many malformed tool calls.", steps=step,
+                                        tool_calls=tool_count, failures=total_failures)
                 continue
 
             if not calls:
-                # No tool call and no finish: treat the prose as the final answer.
+                done, total = self._counts()
+                pending = total > done
+                asking = text.rstrip().endswith("?")
+                claims_done = bool(re.search(r"\b(done|complete|completed|finished|all set)\b", text.lower()))
+                if not chat_mode and pending and not asking and not claims_done and nudges < cfg.max_nudges:
+                    nudges += 1
+                    self.memory.add("user", (
+                        "You replied without calling a tool or finish. If the whole task is complete and verified, "
+                        "call finish with a summary. Otherwise carry out the next step now with a tool call."))
+                    continue
                 self._finish_tasks()
-                return RunResult("finished", text.strip(), self.step, tool_count, total_failures)
+                return self._result("finished", strip_tool_blocks(text) or text.strip(), steps=step,
+                                    tool_calls=tool_count, failures=total_failures, shown=True, chat=chat_mode and tool_count == 0)
 
             results_text: list[str] = []
             if parse_errors:
-                results_text.append("Some tool blocks were invalid: " + "; ".join(parse_errors))
+                results_text.append("Some tool blocks were invalid and were skipped: " + "; ".join(parse_errors))
             finished: str | None = None
             any_fail = False
             for call in calls:
@@ -216,19 +332,25 @@ class Agent:
                 self.emit("tool_call", {"name": call.name, "args": call.args})
                 result = self.executor.run(call)
                 tool_count += 1
-                self.db.log_run(self.session_id, self.step, "tool", call.name, call.args, result.output, result.ok)
+                self.db.log_run(self.session_id, step, "tool", call.name, call.args, result.output, result.ok)
                 self.emit("tool_result", {"name": call.name, "ok": result.ok, "output": result.output})
                 results_text.append(f"Tool `{call.name}` result:\n{result.render()}")
+                sig = (call.name, json.dumps(call.args, sort_keys=True, default=str)[:300])
                 if not result.ok:
                     any_fail = True
-                    sig = (call.name, str(sorted(call.args.items()))[:200])
                     same_fail_count = same_fail_count + 1 if sig == last_failed_sig else 1
                     last_failed_sig = sig
+                    last_ok_sig, repeat_streak = None, 0
+                else:
+                    full_sig = sig + (hashlib.md5(result.output.encode("utf-8", "replace")).hexdigest(),)
+                    repeat_streak = repeat_streak + 1 if full_sig == last_ok_sig else 1
+                    last_ok_sig = full_sig
 
             if finished is not None:
                 self._finish_tasks()
-                self.db.log_run(self.session_id, self.step, "finish", "finish", "", finished, True)
-                return RunResult("finished", finished, self.step, tool_count, total_failures)
+                self.db.log_run(self.session_id, step, "finish", "finish", "", finished, True)
+                return self._result("finished", finished, steps=step, tool_calls=tool_count,
+                                    failures=total_failures, shown=False, chat=chat_mode and tool_count == 0)
 
             if any_fail:
                 failures_in_row += 1
@@ -241,18 +363,25 @@ class Agent:
             feedback = "\n\n".join(results_text)
             if any_fail:
                 feedback += ("\n\nA tool failed. Diagnose the error from the output above, fix the cause "
-                             f"and try again ({cfg.max_retries - failures_in_row + 1} attempt(s) left before stopping).")
+                             f"and try again ({max(cfg.max_retries - failures_in_row + 1, 0)} attempt(s) left before stopping).")
+            if repeat_streak >= cfg.loop_warn:
+                feedback += ("\n\nYou have made the same call with the same result several times. "
+                             "Change your approach, or call finish if the task is done or you are blocked.")
             self.memory.add("user", feedback)
 
-            if same_fail_count > cfg.max_retries or failures_in_row > cfg.max_retries:
-                msg = (f"Stopped after {failures_in_row} consecutive failing steps. "
-                       "Last error is in the history; adjust the request or fix manually.")
+            if repeat_streak >= cfg.loop_abort:
+                msg = "Stopped: the agent kept repeating the same action with the same result (stuck in a loop)."
                 self.emit("error", {"text": msg})
-                return RunResult("aborted", msg, self.step, tool_count, total_failures)
+                return self._result("aborted", msg, steps=step, tool_calls=tool_count, failures=total_failures)
+            if same_fail_count > cfg.max_retries or failures_in_row > cfg.max_retries:
+                msg = (f"Stopped after {max(failures_in_row, same_fail_count)} failing attempts in a row. "
+                       "The last error is in the history; adjust the request or fix it manually.")
+                self.emit("error", {"text": msg})
+                return self._result("aborted", msg, steps=step, tool_calls=tool_count, failures=total_failures)
 
-        msg = f"Reached the step limit ({cfg.max_steps}). Ask me to continue to resume."
+        msg = f"Reached the step limit ({cfg.max_steps}). Send another message to continue, or raise the limit in Settings."
         self.emit("warning", {"text": msg})
-        return RunResult("max_steps", msg, cfg.max_steps, tool_count, total_failures)
+        return self._result("max_steps", msg, steps=cfg.max_steps, tool_calls=tool_count, failures=total_failures)
 
     def _finish_tasks(self) -> None:
         for i, t in enumerate(self.db.list_tasks(self.session_id), 1):

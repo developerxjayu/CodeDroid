@@ -25,7 +25,8 @@ DEFAULT_SETTINGS = {
     "provider": "nvidia",
     "model.nvidia": "meta/llama-3.1-70b-instruct",
     "model.gemini": "gemini-2.0-flash",
-    "agent.max_steps": "25",
+    "agent.max_steps": "0",            # 0 = unlimited
+    "agent.max_tokens": "8192",        # max tokens the model may write per reply
     "agent.max_retries": "3",
     "agent.planning": "on",
     "agent.command_timeout": "120",
@@ -33,6 +34,7 @@ DEFAULT_SETTINGS = {
     "search.fallback": "duckduckgo",   # duckduckgo | none
     "ui.animations": "on",
     "ui.stream": "on",
+    "ui.show_reasoning": "on",
 }
 
 
@@ -61,13 +63,18 @@ def parse_env_file(path: Path) -> dict[str, str]:
 
 
 def load_env(extra_paths: list[Path] | None = None) -> None:
-    """Load .env files without overriding variables already in the environment."""
-    paths = [Path.cwd() / ".env", BASE_DIR / ".env", DATA_DIR / ".env"]
-    paths += extra_paths or []
+    """Load .env files into os.environ.
+
+    Priority (highest first): real environment > ~/.codedroid/.env (written by the app's
+    Settings screen) > ./.env > <app dir>/.env.  Empty values are ignored, so the blank
+    template created by install.sh can never hide a key saved elsewhere.
+    """
+    paths = [DATA_DIR / ".env", Path.cwd() / ".env", BASE_DIR / ".env"] + (extra_paths or [])
     for p in paths:
         if p.is_file():
             for k, v in parse_env_file(p).items():
-                os.environ.setdefault(k, v)
+                if v and not os.environ.get(k):
+                    os.environ[k] = v
 
 
 def get_key(name: str) -> str | None:

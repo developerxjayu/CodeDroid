@@ -52,6 +52,20 @@ CREATE TABLE IF NOT EXISTS preferences (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS processes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    command TEXT NOT NULL,
+    cwd TEXT,
+    pid INTEGER,
+    ident TEXT,
+    log_path TEXT,
+    status TEXT NOT NULL DEFAULT 'stopped',
+    started_at REAL,
+    stopped_at REAL,
+    UNIQUE(project_id, name)
+);
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
 CREATE INDEX IF NOT EXISTS idx_runs_session ON agent_runs(session_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id);
@@ -205,3 +219,31 @@ class Database:
     def list_runs(self, session_id: int, limit: int = 100) -> list[dict]:
         return self._all("SELECT * FROM agent_runs WHERE session_id=? ORDER BY id DESC LIMIT ?",
                          (session_id, limit))
+
+    # ---- background processes
+    def get_process(self, project_id: int | None, name: str) -> dict | None:
+        return self._one("SELECT * FROM processes WHERE project_id IS ? AND name=?", (project_id, name))
+
+    def list_processes(self, project_id: int | None = None, all_projects: bool = False) -> list[dict]:
+        if all_projects:
+            return self._all("SELECT * FROM processes ORDER BY name")
+        return self._all("SELECT * FROM processes WHERE project_id IS ? ORDER BY name", (project_id,))
+
+    def upsert_process(self, project_id: int | None, name: str, command: str, cwd: str, log_path: str) -> dict:
+        if self.get_process(project_id, name):
+            self._exec("UPDATE processes SET command=?, cwd=?, log_path=? WHERE project_id IS ? AND name=?",
+                       (command, cwd, log_path, project_id, name))
+        else:
+            self._exec("INSERT INTO processes(project_id,name,command,cwd,log_path) VALUES(?,?,?,?,?)",
+                       (project_id, name, command, cwd, log_path))
+        return self.get_process(project_id, name)
+
+    def set_process_running(self, process_id: int, pid: int, ident: str) -> None:
+        self._exec("UPDATE processes SET pid=?, ident=?, status='running', started_at=?, stopped_at=NULL WHERE id=?",
+                   (pid, ident, time.time(), process_id))
+
+    def set_process_stopped(self, process_id: int) -> None:
+        self._exec("UPDATE processes SET status='stopped', stopped_at=? WHERE id=?", (time.time(), process_id))
+
+    def delete_process(self, process_id: int) -> None:
+        self._exec("DELETE FROM processes WHERE id=?", (process_id,))

@@ -48,7 +48,7 @@ def test_preferences_and_settings(db):
     assert s.get("provider") == "nvidia"           # default
     s.set("provider", "gemini")
     assert s.get("provider") == "gemini"
-    assert s.get_int("agent.max_steps") == 25
+    assert s.get_int("agent.max_steps") == 0          # unlimited by default
     s.set("agent.max_steps", "abc")
     assert s.get_int("agent.max_steps", 7) == 7
     assert s.is_on("ui.animations")

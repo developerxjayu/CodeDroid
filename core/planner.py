@@ -55,7 +55,7 @@ class Planner:
         prompt = PLAN_PROMPT.format(context=context or "(empty project)", request=request)
         try:
             text = self.provider.chat([{"role": "user", "content": prompt}], self.model,
-                                      stream=False, temperature=0.1, max_tokens=700)
+                                      stream=False, temperature=0.1, max_tokens=1500)
         except ProviderError:
             raise
         tasks = parse_plan(text)

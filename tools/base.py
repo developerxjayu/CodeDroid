@@ -48,6 +48,8 @@ class ToolContext:
     search_fallback: str = "duckduckgo"
     http: object | None = None              # requests-like session for web tools
     on_output: Callable[[str], None] | None = None  # live command output
+    project_id: int | None = None           # for background-process bookkeeping
+    log_dir: Path | None = None             # where background-process logs live
 
     def resolve(self, path: str) -> Path:
         """Resolve a path inside the project root; refuse escapes."""
@@ -152,9 +154,9 @@ class ToolRegistry:
 
 
 def default_registry() -> ToolRegistry:
-    from . import filesystem, git, project, terminal, testing, web
+    from . import filesystem, git, processes, project, terminal, testing, web
     reg = ToolRegistry()
-    for mod in (filesystem, terminal, git, testing, web, project):
+    for mod in (filesystem, terminal, processes, git, testing, web, project):
         for t in mod.TOOLS:
             reg.register(t)
     return reg

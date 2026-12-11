@@ -32,6 +32,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-anim", action="store_true", help="disable boot animation")
     ap.add_argument("--home", help="data directory (default ~/.codedroid)")
     ap.add_argument("--projects", help="projects directory (default ~/codedroid-projects)")
+    ap.add_argument("--hard-reset", action="store_true", help="wipe ALL CodeDroid data (settings, keys, memory, projects) and exit")
     ap.add_argument("--init-db", action="store_true", help="initialise the database and exit")
     args = ap.parse_args(argv)
 
@@ -50,6 +51,24 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{cfg.APP_NAME} {cfg.VERSION}")
         return 0
 
+    if args.hard_reset:
+        from config import reset as reset_mod
+        targets = reset_mod.plan()
+        print("This will PERMANENTLY delete:")
+        for t in targets:
+            print(f"  - {t.label}: {t.path}  ({t.files} files, {reset_mod.human_size(t.size)})"
+                  + (f"  [SKIPPED: {t.problem}]" if t.problem else ""))
+        if input("Type RESET to confirm: ").strip() != "RESET":
+            print("Cancelled.")
+            return 1
+        rep = reset_mod.hard_reset(targets)
+        for d in rep.deleted:
+            print("deleted", d)
+        for e in rep.errors:
+            print("error:", e)
+        print("Reset complete." if not rep.errors else "Reset finished with errors.")
+        return 0
+
     cfg.load_env()
     cfg.DATA_DIR.mkdir(parents=True, exist_ok=True)
     db = Database(cfg.DB_PATH)
@@ -64,7 +83,7 @@ def main(argv: list[str] | None = None) -> int:
     except (KeyboardInterrupt, EOFError):
         print("\nBye.")
     finally:
-        db.close()
+        app.db.close()
     return 0
 
 

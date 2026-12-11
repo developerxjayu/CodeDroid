@@ -42,6 +42,7 @@ commands and tests, reads errors, fixes and retries, then reports. **Ctrl+C** ca
 | `/project [list\|new <n>\|open <n>\|info]` | project management |
 | `/search <query>` | web search (Tavily, DuckDuckGo fallback) |
 | `/test` `/git` | run tests / git status |
+| `/ps` `/start <name>` `/stop <name\|all>` `/logs <name>` | background processes (servers, bots) |
 | `/history` `/settings` `/new` `/clear` `/menu` `/quit` | |
 
 Shortcuts at the chat prompt: F1 help · F2 model · F3 provider · F4 project · F5 history · F10 menu · Ctrl+L clear · Ctrl+D leave.
@@ -63,6 +64,25 @@ interface/     app, ui, runner, theme, animations   database/  SQLite   config/ 
 ```
 Data lives in `~/.codedroid` (DB, backups, prompt history); projects in `~/codedroid-projects`
 (override with `CODEDROID_HOME` / `CODEDROID_PROJECTS`).
+
+### Background processes ("start the telegram bot")
+The agent has `start_process`, `stop_process`, `restart_process`, `list_processes` and `process_logs`. Processes run
+detached with a log file, are remembered in the database (so "stop the bot" still works after restarting CodeDroid),
+and are shown in *Project Manager → Background processes*. Starting one needs approval unless auto-approve is `all`.
+
+### Other behaviour
+- **Reasoning** from models that expose it (`<think>` tags, NVIDIA `reasoning_content`, Gemini 2.5+ thoughts) is shown
+  in a dim panel; toggle with *Settings → Show reasoning*. It is never stored in conversation memory.
+- **Steps are unlimited by default** (`0`). Set any whole number in *Settings → Max steps per task*. *Max reply tokens*
+  (default 8192) prevents long files being cut off mid tool call; if a reply is truncated the agent is told to split the work
+  (`append_file`) and retries.
+- **Multi-line paste** stays one message: line breaks inside a paste do not submit. Typed Enter sends; `Alt+Enter`
+  or `Ctrl+J` inserts a newline.
+- **Greetings and simple questions** ("hi") get a plain answer, no plan or tools.
+- **API keys saved in Settings persist** across restarts (`~/.codedroid/.env`; empty values in a template `.env` no longer hide them).
+- **Hard reset**: *Settings → Hard reset* or `python codedroid.py --hard-reset`. Securely overwrites then deletes the data
+  folder (settings, keys, history, backups) and the projects folder; there is no trash. Requires typing `RESET`;
+  refuses to touch your home folder, `/`, or the program folder.
 
 ## Tests and what they prove
 ```bash

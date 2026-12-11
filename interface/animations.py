@@ -1,16 +1,21 @@
 """Boot sequence, spinners and progress helpers."""
 from __future__ import annotations
 
+import re
+import textwrap
 import time
 from contextlib import contextmanager
 
 from rich.console import Console, Group
 from rich.live import Live
 from rich.panel import Panel
+from rich.spinner import Spinner
 from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich.text import Text
 
-from .theme import BANNER, BANNER_COLORS, BLUE, CYAN, MAGENTA, gradient
+from core.executor import split_think
+
+from .theme import BANNER, BANNER_COLORS, BLUE, CYAN, DIM, MAGENTA, gradient
 
 GLITCH = "▒░▓█▌▐╳#%&@"
 
@@ -67,35 +72,70 @@ def thinking(console: Console, label: str = "Thinking", animate: bool = True):
 
 
 class StreamView:
-    """Live panel showing the tail of a streaming response with a token counter."""
+    """Live view while the model works.
 
-    def __init__(self, console: Console, title: str = "CodeDroid", enabled: bool = True):
+    Shows a spinner, the model's reasoning (last few lines, dim italic) and a one-line status such as
+    "preparing write_file → styles.css". Raw tool JSON is never displayed.
+    """
+
+    def __init__(self, console: Console, enabled: bool = True, show_reasoning: bool = True):
         self.console = console
-        self.title = title
         self.enabled = enabled and console.is_terminal
+        self.show_reasoning = show_reasoning
         self.buf = ""
+        self.reasoning = ""
         self.live: Live | None = None
         self._last = 0.0
+        self._t0 = time.time()
 
     def __enter__(self):
         if self.enabled:
-            self.live = Live(self._render(), console=self.console, refresh_per_second=12, transient=True)
+            self.live = Live(self._render(), console=self.console, refresh_per_second=10, transient=True)
             self.live.start()
         return self
 
     def feed(self, text: str) -> None:
         self.buf += text
-        if self.live and time.time() - self._last > 0.08:
+        self._tick()
+
+    def feed_reasoning(self, text: str) -> None:
+        self.reasoning += text
+        self._tick()
+
+    def _tick(self) -> None:
+        if self.live and time.time() - self._last > 0.1:
             self._last = time.time()
             self.live.update(self._render())
 
+    @staticmethod
+    def status_for(content: str) -> str:
+        if "```tool" in content or "```json tool" in content:
+            tools = re.findall(r'"(?:tool|name)"\s*:\s*"([A-Za-z_]+)"', content)
+            paths = re.findall(r'"(?:path|name|command)"\s*:\s*"([^"]{1,60})', content)
+            tool = tools[-1] if tools else "a tool call"
+            target = f" → {paths[-1]}" if paths else ""
+            return f"preparing {tool}{target}  ({len(content) / 1000:.1f}k chars)"
+        prose = [l for l in content.splitlines() if l.strip()]
+        return prose[-1].strip() if prose else "working…"
+
     def _render(self):
-        tail = self.buf.splitlines()[-6:]
-        width = max(self.console.size.width - 6, 20)
-        body = Text("\n".join(l[:width] for l in tail) or "…", style="#9fb4d9", no_wrap=True, overflow="ellipsis")
-        sub = Text(f" {len(self.buf.split())} words ", style=f"bold {MAGENTA}")
-        return Panel(Group(body), title=Text(f" {self.title} ", style=f"bold {CYAN}"), subtitle=sub,
-                     border_style=BLUE, padding=(0, 1))
+        think, content = split_think(self.buf)
+        reasoning = (self.reasoning + ("\n" + think if think else "")).strip()
+        width = max(self.console.size.width - 8, 20)
+        status = self.status_for(content)
+        status = status if len(status) <= width else status[: width - 1] + "…"
+        head = Spinner("dots12", text=Text(" " + status, style=f"bold {CYAN}"), style=MAGENTA)
+        rows = [head]
+        if self.show_reasoning and reasoning:
+            lines: list[str] = []
+            for raw in reasoning.splitlines()[-12:]:
+                lines.extend(textwrap.wrap(raw, width) or [""])
+            tail = [l for l in lines if l.strip()][-4:]
+            rows.append(Text("\n".join(tail), style=f"italic {DIM}", no_wrap=False))
+        secs = int(time.time() - self._t0)
+        sub = Text(f" {secs}s ", style=f"bold {MAGENTA}")
+        title = Text(" thinking " if reasoning and not content.strip() else " working ", style=f"bold {CYAN}")
+        return Panel(Group(*rows), title=title, subtitle=sub, border_style=BLUE, padding=(0, 1))
 
     def __exit__(self, *exc):
         if self.live:

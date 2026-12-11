@@ -118,39 +118,40 @@ def test_debug_loop_error_is_fed_back_and_fixed(env):
 def test_retry_limit_aborts_repeated_failures(env):
     fail = tool_block("run_command", command="python3 -c 'raise SystemExit(2)'")
     agent, _ = env.make([PLAN] + [fail] * 10, max_retries=2)
-    r = agent.run("do it")
+    r = agent.run("implement the failing script and run it")
     assert r.status == "aborted" and r.steps <= 4 and r.failures >= 3
 
 
 def test_step_limit(env):
     agent, _ = env.make([PLAN] + [tool_block("list_dir")] * 10, max_steps=3)
-    r = agent.run("loop forever")
+    r = agent.run("implement a loop and run it")
     assert r.status == "max_steps" and r.steps == 3
 
 
 def test_malformed_tool_calls_recover_then_abort(env):
     bad = "```tool\n{broken\n```"
     agent, prov = env.make([PLAN, bad, tool_block("finish", summary="ok")])
-    assert agent.run("x").status == "finished"
+    assert agent.run("implement x and run it").status == "finished"
     agent2, _ = env.make([PLAN] + [bad] * 8, max_retries=2)
-    assert agent2.run("x").status == "aborted"
+    assert agent2.run("implement x and run it").status == "aborted"
 
 
 def test_prose_only_reply_is_final_answer(env):
-    agent, _ = env.make([PLAN, "Python is a language."])
+    agent, _ = env.make(["Python is a language."])
     r = agent.run("what is python?")
-    assert r.status == "finished" and "language" in r.summary
+    assert r.status == "finished" and "language" in r.summary and r.chat
+    assert r.tool_calls == 0
 
 
 def test_provider_errors_reported_not_raised(env):
     agent, _ = env.make([PLAN, RateLimitError("429 again")])
-    r = agent.run("x")
+    r = agent.run("implement x and run it")
     assert r.status == "error" and "Rate limited" in r.summary
     agent, _ = env.make([AuthError("bad key")])
-    assert agent.run("x").status == "error"
+    assert agent.run("implement x and run it").status == "error"
     # planning failure (non-auth) degrades to a single task, run continues
     agent, _ = env.make([ProviderError("plan boom"), tool_block("finish", summary="done anyway")])
-    r = agent.run("x")
+    r = agent.run("implement x and run it")
     assert r.status == "finished" and any(k == "warning" for k, _ in env.events)
 
 
