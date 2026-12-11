@@ -1,9 +1,16 @@
-"""UI primitives: screens, arrow-key menus, prompts, panels, approval dialogs."""
+"""UI primitives: banner, boxed menus (grid + list), prompts, panels, approval dialogs.
+
+Layout of every top-level screen, top to bottom:
+    banner box  →  status lines  →  menu box (2x2 grid)  →  panel box (list)  →  chat / output
+"""
 from __future__ import annotations
 
 import sys
+import time
 
 from rich import box as rich_box
+from rich.align import Align
+from rich.cells import cell_len, set_cell_size
 from rich.console import Console, Group
 from rich.markdown import Markdown
 from rich.markup import escape
@@ -13,15 +20,145 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
+from config.settings import TAGLINE, VERSION
 from core.executor import strip_tool_blocks  # noqa: F401  (re-exported for the interface)
 
-from .theme import BLUE, CYAN, DIM, GREEN, MAGENTA, PT_STYLE, RED, RICH_THEME, SECTIONS, YELLOW, gradient
+from .theme import (ACTIVE_BG, BLUE, CYAN, DIM, EDGE, GREEN, GREY, MAGENTA, PT_STYLE, RED, RICH_THEME, WHITE,
+                    YELLOW, banner_art, gradient)
 
 Option = str | tuple  # label or (label, hint)
+MAX_WIDTH = 140
+RICH_STYLE = {"b": EDGE, "c": WHITE, "a": f"bold #000000 on {ACTIVE_BG}", "t": f"bold {WHITE}", "h": DIM,
+              "o": WHITE, "n": GREY}
+PT_KIND = {"b": "class:edge", "c": "class:cell", "a": "class:cell.active", "t": "class:title", "h": "class:hint",
+           "o": "class:option", "n": "class:num", "s": "class:selected"}
 
 
 def is_interactive() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+# ====================================================================== pure layout helpers
+def fit(text: str, width: int, align: str = "left") -> str:
+    """Pad or cut `text` to exactly `width` terminal cells."""
+    if width <= 0:
+        return ""
+    if cell_len(text) > width:
+        return set_cell_size(text, width)
+    pad = width - cell_len(text)
+    if align == "center":
+        return " " * (pad // 2) + text + " " * (pad - pad // 2)
+    if align == "right":
+        return " " * pad + text
+    return text + " " * pad
+
+
+def grid_lines(labels: list[str], width: int, active: int | None, cols: int = 2, cell_h: int = 1,
+               title: str = "") -> list[list[tuple[str, str, int | None]]]:
+    """A bordered grid of equal cells. Each line is a list of (kind, text, cell_index) segments.
+
+    kinds: 'b' border, 'c' cell, 'a' active (inverted) cell.
+    """
+    n = len(labels)
+    rows = -(-n // cols)
+    inner = width - (cols + 1)
+    base, extra = divmod(inner, cols)
+    widths = [base + (1 if i < extra else 0) for i in range(cols)]
+
+    def hline(left: str, mid: str, right: str, ttl: str = "") -> list:
+        s = left
+        for ci, w in enumerate(widths):
+            bar = "─" * w
+            if ttl and ci == 0:
+                t = f"─ {ttl} "
+                bar = fit(t, w) if cell_len(t) >= w else t + "─" * (w - cell_len(t))
+            s += bar + (mid if ci < cols - 1 else right)
+        return [("b", s, None)]
+
+    lines = [hline("┌", "┬", "┐", title)]
+    for r in range(rows):
+        for h in range(cell_h):
+            segs: list = [("b", "│", None)]
+            for c, w in enumerate(widths):
+                i = r * cols + c
+                if i < n:
+                    text = f"[{i + 1}] {labels[i]}" if h == cell_h // 2 else ""
+                    segs.append(("a" if i == active else "c", fit(text, w, "center"), i))
+                else:
+                    segs.append(("c", " " * w, None))
+                segs.append(("b", "│", None))
+            lines.append(segs)
+        lines.append(hline("├", "┼", "┤") if r < rows - 1 else hline("└", "┴", "┘"))
+    return lines
+
+
+def list_lines(title: str, labels: list[str], hints: list[str], icons: list[str] | None, sel: int | None,
+               start: int, page: int, width: int, footer: str = "", numbers: bool = True,
+               ) -> list[list[tuple[str, str, int | None]]]:
+    """A bordered list box. kinds: 'b' border, 's' selected row, 'o' option, 'n' number, 'h' hint."""
+    n = len(labels)
+    inner = width - 2
+
+    def border(left: str, right: str, ttl: str = "") -> list:
+        if ttl:
+            t = f"─ {ttl} "
+            body = fit(t, inner) if cell_len(t) >= inner else t + "─" * (inner - cell_len(t))
+        else:
+            body = "─" * inner
+        return [("b", left + body + right, None)]
+
+    def text_row(text: str, kind: str = "h") -> list:
+        return [("b", "│", None), (kind, fit(" " + text, inner), None), ("b", "│", None)]
+
+    lines = [border("┌", "┐", title)]
+    if start > 0:
+        lines.append(text_row("↑ more"))
+    for k in range(start, min(start + page, n)):
+        on = k == sel
+        icon = f"{icons[k]} " if icons and k < len(icons) and icons[k] else ""
+        num = (f"{k + 1:>2} " if numbers and n <= 99 else "")
+        left = f" {'▸' if on else ' '} {num}{icon}{labels[k]}"
+        hint = hints[k]
+        right = f"{hint} " if hint else ""
+        if right and inner - cell_len(left) - cell_len(right) < 2:
+            keep = inner - cell_len(left) - 3
+            right = (set_cell_size(hint, keep).rstrip() + " ") if keep >= 4 else ""
+        if cell_len(left) > inner - 1:
+            left = set_cell_size(left, inner - 1)
+        gap = max(inner - cell_len(left) - cell_len(right), 0)
+        if on:
+            segs = [("b", "│", None), ("s", fit(left + " " * gap + right, inner), k), ("b", "│", None)]
+        else:
+            segs = [("b", "│", None), ("o", fit(left + " " * gap, inner - cell_len(right)), k),
+                    ("h", right, k), ("b", "│", None)]
+        lines.append(segs)
+    if start + page < n:
+        lines.append(text_row("↓ more"))
+    if footer:
+        lines.append(border("├", "┤"))
+        lines.append(text_row(footer))
+    lines.append(border("└", "┘"))
+    return lines
+
+
+def rich_text(lines: list[list[tuple[str, str, int | None]]]) -> Text:
+    out = Text(no_wrap=True, overflow="crop")
+    for i, segs in enumerate(lines):
+        for kind, text, _ in segs:
+            out.append(text, style=RICH_STYLE.get(kind, WHITE))
+        if i < len(lines) - 1:
+            out.append("\n")
+    return out
+
+
+def justify(left: Text, right: Text, width: int) -> Text:
+    """`left` flush left, `right` flush right; the right part is dropped when it doesn't fit."""
+    gap = width - left.cell_len - right.cell_len
+    if gap >= 2:
+        return Text.assemble(left, " " * gap, right)
+    out = left.copy()
+    out.truncate(width, overflow="ellipsis")
+    return out
 
 
 class UI:
@@ -30,7 +167,12 @@ class UI:
         self.interactive = is_interactive() if interactive is None else interactive
         self.eof = False        # stdin exhausted in plain mode, so loops can end
         self.dirty = False      # something worth reading is on screen (don't wipe it unseen)
+        self.used_rows = 0      # rows taken by the header drawn by begin_screen (for list paging)
         self._flash: list[tuple[str, str]] = []
+
+    @property
+    def width(self) -> int:
+        return max(24, min(self.console.size.width, MAX_WIDTH))
 
     # ------------------------------------------------------------ output
     def print(self, *a, **kw):
@@ -38,37 +180,38 @@ class UI:
         self.console.print(*a, **kw)
 
     def rule(self, title: str = ""):
-        self.console.print(Rule(Text(title, style=f"bold {CYAN}") if title else "", style=BLUE))
+        self.console.print(Rule(Text(title, style=f"bold {WHITE}") if title else "", style=EDGE))
 
     def info(self, msg: str):
         self.dirty = True
-        self.console.print(f"[cd.cyan]ℹ[/] {escape(msg)}")
+        self.console.print(f"[cd.dim][·][/] {escape(msg)}")
 
     def ok(self, msg: str):
         self.dirty = True
-        self.console.print(f"[cd.ok]✔[/] {escape(msg)}")
+        self.console.print(f"[cd.ok][✓][/] {escape(msg)}")
 
     def warn(self, msg: str):
         self.dirty = True
-        self.console.print(f"[cd.warn]⚠[/] {escape(msg)}")
+        self.console.print(f"[cd.warn][!][/] {escape(msg)}")
 
     def error(self, msg: str):
         self.dirty = True
-        self.console.print(Panel(Text(msg), title="Error", title_align="left", border_style=RED, padding=(0, 1)))
+        self.console.print(Panel(Text(msg), title=Text(" ✗ Error ", style=f"bold {RED}"), title_align="left",
+                                 border_style=RED, padding=(0, 1)))
 
     def flash(self, msg: str, kind: str = "ok"):
         """A one-line notice shown under the next screen header (survives the screen clear)."""
         self._flash.append((kind, msg))
 
-    def panel(self, body, title: str = "", border: str = BLUE, **kw):
+    def panel(self, body, title: str = "", border: str = EDGE, **kw):
         self.dirty = True
-        self.console.print(Panel(body, title=Text(f" {title} ", style=f"bold {CYAN}") if title else None,
+        self.console.print(Panel(body, title=Text(f" {title} ", style=f"bold {WHITE}") if title else None,
                                  title_align="left", border_style=border, padding=(0, 1), **kw))
 
     def table(self, title: str, columns: list[str], rows: list[list], widths: list[int | None] | None = None):
         self.dirty = True
-        t = Table(title=Text(title, style=f"bold {CYAN}"), border_style=BLUE, header_style=f"bold {MAGENTA}",
-                  title_justify="left", expand=False)
+        t = Table(title=Text(title, style=f"bold {WHITE}"), border_style=EDGE, header_style=f"bold {GREY}",
+                  title_justify="left", expand=False, box=rich_box.SQUARE)
         for i, c in enumerate(columns):
             t.add_column(c, max_width=(widths[i] if widths else None), overflow="fold")
         for r in rows:
@@ -83,36 +226,65 @@ class UI:
         self.console.print(Syntax(diff_text, "diff", theme="monokai", word_wrap=True))
 
     # ------------------------------------------------------------ screens
-    def begin_screen(self, section: str, crumbs: list[str], lines: list | None = None,
-                     tagline: str | None = None) -> str:
-        """Clear the screen and draw a framed header unique to `section`. Returns the accent colour.
+    def _emit(self, renderable):
+        """Print a header piece and remember how many rows it used."""
+        try:
+            self.used_rows += len(self.console.render_lines(renderable, pad=False))
+        except Exception:
+            self.used_rows += 1
+        self.console.print(renderable)
 
-        If something readable was printed since the last screen, wait for Enter first so it is not
-        wiped before the user can read it.
+    def banner_panel(self, tagline: str | None = None) -> Panel:
+        """Full-width banner box: big CODEDROID art, tagline bottom-left, version tag bottom-right."""
+        w = self.width
+        art, shades = banner_art(w, self.console.size.height)
+        rows = [Align.center(Text(line, style=f"bold {shade}", no_wrap=True)) for line, shade in zip(art, shades)]
+        foot = Table.grid(expand=True)
+        foot.add_column(justify="left", ratio=1)
+        foot.add_column(justify="right")
+        foot.add_row(Text((tagline or TAGLINE) if w >= 60 else "", style=DIM, no_wrap=True),
+                     Text(f"[◈] CodeDroid {VERSION}", style=GREY, no_wrap=True))
+        pad_top = 1 if len(art) > 1 else 0
+        return Panel(Group(*([Text("")] * pad_top), *rows, Text(""), foot), box=rich_box.SQUARE,
+                     border_style=EDGE, padding=(0, 1), width=w)
+
+    def crumb_bar(self, crumbs: list[str]) -> Panel:
+        """One-line header box for sub-screens: CODEDROID ▸ crumb ▸ crumb ........ version."""
+        left = Text("CODEDROID", style=f"bold {WHITE}")
+        for i, c in enumerate(crumbs):
+            left.append(" ▸ ", style=DIM)
+            left.append(c, style=f"bold {WHITE}" if i == len(crumbs) - 1 else GREY)
+        return Panel(justify(left, Text(f"v{VERSION}", style=DIM), self.width - 4), box=rich_box.SQUARE,
+                     border_style=EDGE, padding=(0, 1), width=self.width)
+
+    def menu_box(self, title: str, labels: list[str], active: int | None, cell_h: int = 1) -> Text:
+        return rich_text(grid_lines(labels, self.width, active, 2, cell_h, title))
+
+    def begin_screen(self, section: str, crumbs: list[str], lines: list | None = None,
+                     tagline: str | None = None, banner: bool = False,
+                     menu: tuple[str, list[str], int | None] | None = None) -> str:
+        """Clear the screen and draw the header.
+
+        banner=True draws the big banner box, otherwise a one-line crumb bar. `lines` (status text) go
+        under it; `menu=(title, labels, active)` draws the static menu grid with `active` inverted.
+        If something readable was printed since the last screen, wait for Enter first so it is not wiped.
         """
-        spec = SECTIONS.get(section, SECTIONS["main"])
-        accent = spec["accent"]
         if self.dirty and self.interactive:
             self.pause()
         self.dirty = False
         if self.console.is_terminal:
             self.console.clear()
-        title = Text()
-        title.append("◈ ", style=f"bold {accent}")
-        for i, c in enumerate(crumbs):
-            title.append(c, style=f"bold {accent}" if i == len(crumbs) - 1 else DIM)
-            if i < len(crumbs) - 1:
-                title.append(" ▸ ", style=DIM)
-        body = [title] + list(lines or [])
-        if tagline:
-            body.insert(1, Text(tagline, style=DIM))
-        self.console.print(Panel(Group(*body), box=getattr(rich_box, spec["box"]), border_style=accent,
-                                 padding=(0, 1)))
+        self.used_rows = 0
+        self._emit(self.banner_panel(tagline) if banner else self.crumb_bar(crumbs))
+        for line in lines or []:
+            self._emit(line)
+        if menu:
+            self._emit(self.menu_box(*menu))
         while self._flash:
             kind, msg = self._flash.pop(0)
-            sym, color = {"ok": ("✔", GREEN), "warn": ("⚠", YELLOW), "error": ("✘", RED)}.get(kind, ("ℹ", CYAN))
-            self.console.print(Text(f" {sym} {msg}", style=f"bold {color}"))
-        return accent
+            sym, color = {"ok": ("✓", GREEN), "warn": ("!", YELLOW), "error": ("✗", RED)}.get(kind, ("·", GREY))
+            self._emit(Text(f" [{sym}] {msg}", style=f"bold {color}"))
+        return WHITE
 
     # ------------------------------------------------------------ input
     def ask(self, message: str, default: str = "", secret: bool = False) -> str | None:
@@ -130,7 +302,7 @@ class UI:
         from prompt_toolkit.styles import Style
         try:
             val = prompt([("class:prompt", f"{message} "), ("class:hint", f"[{default}] " if default else ""),
-                          ("class:prompt", "› ")], style=Style.from_dict(PT_STYLE), is_password=secret)
+                          ("class:prompt", "❯ ")], style=Style.from_dict(PT_STYLE), is_password=secret)
         except (EOFError, KeyboardInterrupt):
             return None
         return val.strip() or default
@@ -157,20 +329,35 @@ class UI:
         idx = self.select(question, ["Yes", "No"], default=0 if default else 1, cancel_value=None)
         return idx == 0
 
-    def select(self, title: str, options: list[Option], default: int = 0, cancel_value=None,
-               footer: str = "↑/↓ move · Enter select · number jumps · Esc back",
-               accent: str = CYAN, icons: list[str] | None = None):
-        """Arrow-key menu. Returns the selected index, or cancel_value on Esc/q/Ctrl-C."""
+    @staticmethod
+    def _split(options: list[Option]) -> tuple[list[str], list[str]]:
         labels = [o[0] if isinstance(o, tuple) else o for o in options]
         hints = [o[1] if isinstance(o, tuple) and len(o) > 1 else "" for o in options]
+        return labels, hints
+
+    def select(self, title: str, options: list[Option], default: int = 0, cancel_value=None,
+               footer: str = "↑/↓ move · Enter select · number jumps · Esc back",
+               accent: str = WHITE, icons: list[str] | None = None):
+        """Boxed list menu. Returns the selected index, or cancel_value on Esc/q/Ctrl-C."""
+        labels, hints = self._split(options)
         if not labels:
             return cancel_value
         if not self.interactive:
             return self._select_plain(title, labels, hints, default, cancel_value)
         return self._select_tui(title, labels, hints, default, cancel_value, footer, accent, icons)
 
+    def grid_select(self, title: str, options: list[Option], default: int = 0, cancel_value=None,
+                    footer: str = "←/→/↑/↓ move · Enter select · 1-4 jump · tap a cell"):
+        """The 2-column menu grid (Chat / Projects / Settings / Exit). Returns index or cancel_value."""
+        labels, hints = self._split(options)
+        if not labels:
+            return cancel_value
+        if not self.interactive:
+            return self._select_plain(title, labels, hints, default, cancel_value)
+        return self._grid_tui(title, labels, default, cancel_value, footer)
+
     def _select_plain(self, title, labels, hints, default, cancel_value):
-        self.console.print(Text(title, style=f"bold {CYAN}"))
+        self.console.print(Text(title, style=f"bold {WHITE}"))
         for i, (l, h) in enumerate(zip(labels, hints), 1):
             self.console.print(f"  {i}. {l}" + (f"  - {h}" if h else ""), markup=False)
         try:
@@ -188,40 +375,143 @@ class UI:
             return int(raw) - 1
         return cancel_value
 
+    @staticmethod
+    def _pt_fragments(lines):
+        out = []
+        for i, segs in enumerate(lines):
+            for kind, text, idx in segs:
+                if text:
+                    out.append((PT_KIND.get(kind, ""), text, idx))
+            if i < len(lines) - 1:
+                out.append(("", "\n", None))
+        return out
+
+    def _grid_tui(self, title, labels, default, cancel_value, footer):
+        from prompt_toolkit import Application
+        from prompt_toolkit.formatted_text import FormattedText
+        from prompt_toolkit.key_binding import KeyBindings
+        from prompt_toolkit.layout import Layout, Window
+        from prompt_toolkit.layout.controls import FormattedTextControl
+        from prompt_toolkit.mouse_events import MouseEventType
+        from prompt_toolkit.styles import Style
+
+        n = len(labels)
+        state = {"i": min(max(default, 0), n - 1)}
+        width = self.width
+        free = self.console.size.height - self.used_rows
+        cell_h = 3 if free >= 20 else 1            # tall, touch-friendly cells when there is room
+        app_ref: dict = {}
+
+        def click(idx):
+            def handler(ev):
+                if ev.event_type == MouseEventType.MOUSE_UP:
+                    app_ref["app"].exit(result=idx)
+                    return None
+                return NotImplemented
+            return handler
+
+        def render():
+            frags = []
+            for style, text, idx in self._pt_fragments(grid_lines(labels, width, state["i"], 2, cell_h, title)):
+                frags.append((style, text, click(idx)) if idx is not None else (style, text))
+            frags.append(("class:hint", f"\n {footer}"))
+            return FormattedText(frags)
+
+        kb = KeyBindings()
+        cols = 2
+
+        @kb.add("left")
+        @kb.add("h")
+        @kb.add("s-tab")
+        def _(e):
+            state["i"] = (state["i"] - 1) % n
+
+        @kb.add("right")
+        @kb.add("l")
+        @kb.add("tab")
+        def _(e):
+            state["i"] = (state["i"] + 1) % n
+
+        @kb.add("up")
+        @kb.add("k")
+        def _(e):
+            state["i"] = (state["i"] - cols) % n
+
+        @kb.add("down")
+        @kb.add("j")
+        def _(e):
+            state["i"] = (state["i"] + cols) % n
+
+        for d in "123456789":
+            @kb.add(d)
+            def _(e, d=d):
+                if int(d) <= n:
+                    e.app.exit(result=int(d) - 1)
+
+        @kb.add("enter")
+        def _(e):
+            e.app.exit(result=state["i"])
+
+        @kb.add("escape", eager=True)
+        @kb.add("q")
+        @kb.add("c-c")
+        @kb.add("c-d")
+        def _(e):
+            e.app.exit(result=cancel_value)
+
+        rows = -(-n // cols)
+        height = 2 + rows * cell_h + (rows - 1) + 1
+        app = Application(layout=Layout(Window(FormattedTextControl(render), always_hide_cursor=True, height=height)),
+                          key_bindings=kb, style=Style.from_dict(PT_STYLE), full_screen=False,
+                          erase_when_done=True, mouse_support=True)
+        app_ref["app"] = app
+        try:
+            return app.run()
+        except (EOFError, KeyboardInterrupt):
+            return cancel_value
+
     def _select_tui(self, title, labels, hints, default, cancel_value, footer, accent, icons):
         from prompt_toolkit import Application
         from prompt_toolkit.formatted_text import FormattedText
         from prompt_toolkit.key_binding import KeyBindings
         from prompt_toolkit.layout import Layout, Window
         from prompt_toolkit.layout.controls import FormattedTextControl
+        from prompt_toolkit.mouse_events import MouseEventType
         from prompt_toolkit.styles import Style
 
         n = len(labels)
         state = {"i": min(max(default, 0), n - 1)}
+        width = self.width
         rows = self.console.size.height
-        page = max(4, min(n, rows - 10, 14))
+        page = max(3, min(n, rows - self.used_rows - 7, 18))
         style = dict(PT_STYLE)
-        style.update({"title": f"bold {accent}", "selected": f"bold {accent} reverse", "num": accent})
+        if accent and accent != WHITE:                            # approval dialogs tint the selection
+            style.update({"selected": f"bold #000000 bg:{accent}", "edge": accent})
+        app_ref: dict = {}
+
+        def start_for(i):
+            return max(0, min(i - page // 2, n - page))
+
+        def handler_for(idx):
+            def handler(ev):
+                if ev.event_type == MouseEventType.MOUSE_UP:
+                    app_ref["app"].exit(result=idx)
+                    return None
+                if ev.event_type == MouseEventType.SCROLL_UP:
+                    state["i"] = max(0, state["i"] - 1)
+                    return None
+                if ev.event_type == MouseEventType.SCROLL_DOWN:
+                    state["i"] = min(n - 1, state["i"] + 1)
+                    return None
+                return NotImplemented
+            return handler
 
         def render():
-            i = state["i"]
-            start = max(0, min(i - page // 2, n - page))
-            out = [("class:title", f" {title}\n")]
-            if start > 0:
-                out.append(("class:hint", "    ↑ more\n"))
-            for k in range(start, min(start + page, n)):
-                sel = k == i
-                icon = f"{icons[k]} " if icons and k < len(icons) else ""
-                num = f"{k + 1:>2}" if n <= 99 else "  "
-                out.append(("class:selected" if sel else "class:num", f" {'▸' if sel else ' '} {num} "))
-                out.append(("class:selected" if sel else "class:option", f"{icon}{labels[k]} "))
-                if hints[k]:
-                    out.append(("class:hint", f" {hints[k]}"))
-                out.append(("", "\n"))
-            if start + page < n:
-                out.append(("class:hint", "    ↓ more\n"))
-            out.append(("class:hint", f" {footer}"))
-            return FormattedText(out)
+            lines = list_lines(title, labels, hints, icons, state["i"], start_for(state["i"]), page, width, footer)
+            frags = []
+            for st, text, idx in self._pt_fragments(lines):
+                frags.append((st, text, handler_for(idx)) if idx is not None else (st, text))
+            return FormattedText(frags)
 
         kb = KeyBindings()
 
@@ -275,10 +565,11 @@ class UI:
         def _(e):
             e.app.exit(result=cancel_value)
 
-        app = Application(layout=Layout(Window(FormattedTextControl(render), always_hide_cursor=True,
-                                               height=page + 3 + (2 if n > page else 0))),
+        height = page + 4 + (1 if footer else 1) + (2 if n > page else 0)
+        app = Application(layout=Layout(Window(FormattedTextControl(render), always_hide_cursor=True, height=height)),
                           key_bindings=kb, style=Style.from_dict(style), full_screen=False,
-                          erase_when_done=True, mouse_support=False)
+                          erase_when_done=True, mouse_support=True)
+        app_ref["app"] = app
         try:
             return app.run()
         except (EOFError, KeyboardInterrupt):
@@ -304,14 +595,14 @@ class UI:
     # ------------------------------------------------------------ approvals
     def approve(self, kind: str, summary: str, detail: str = "", allow_session: bool = True) -> str:
         """Show an approval dialog. Returns 'yes', 'no' or 'session' (auto-approve edits)."""
-        color = {"destructive": RED, "command": YELLOW, "edit": MAGENTA}.get(kind, MAGENTA)
+        color = {"destructive": RED, "command": YELLOW, "edit": WHITE}.get(kind, WHITE)
         title = {"destructive": "⚠ DESTRUCTIVE ACTION", "command": "Run this command?",
                  "edit": "Change this file?"}.get(kind, "Approval")
         parts = [Text(summary, style="bold")]
         if detail:
             parts.append(Text(""))
             parts.append(Syntax(detail, "diff", theme="monokai", word_wrap=True)
-                         if detail.lstrip().startswith(("---", "@@")) else Text(detail, style="#9fb4d9"))
+                         if detail.lstrip().startswith(("---", "@@")) else Text(detail, style=GREY))
         self.console.print(Panel(Group(*parts), title=Text(f" {title} ", style=f"bold {color}"),
                                  title_align="left", border_style=color, padding=(0, 1)))
         opts = ["Yes, do it", "No, skip"]

@@ -1,7 +1,7 @@
 # CodeDroid — Build. Execute. Evolve.
 
 An autonomous AI coding agent that runs **inside Android Termux** (no root, no APK, no web UI).
-Cyberpunk Rich/Prompt Toolkit terminal interface, NVIDIA NIM + Google Gemini providers, SQLite memory.
+Monochrome Rich/Prompt Toolkit terminal interface, NVIDIA NIM + Google Gemini providers, SQLite memory.
 
 ## Quick start (Termux)
 
@@ -29,8 +29,23 @@ Keys are never hardcoded, never stored in the database, never printed, and are r
 commands the agent runs. Optional `NVIDIA_BASE_URL` / `GEMINI_BASE_URL` point to a self-hosted NIM or proxy.
 
 ## Using it
-Main menu (↑/↓ or `j`/`k`, Enter, number keys, Esc/`q` = back): New Coding Session · Create Project · Open Project ·
-Select AI Provider · Select AI Model · Web Research · Project Manager · Conversation History · Settings · Help · Exit.
+The home screen is a black-and-white banner with a 2x2 menu under it (arrow keys / `h j k l`, Enter, number keys,
+or tap a cell; Esc = back):
+
+```
+┌─ MENU ─────────────┬────────────────────┐
+│     [1] Chat       │    [2] Projects    │
+├────────────────────┼────────────────────┤
+│    [3] Settings    │      [4] Exit      │
+└────────────────────┴────────────────────┘
+```
+- **Chat** — `＋ New chat` plus your old chats (they live in a hidden *scratch* workspace); `⌕ All conversations` shows every project's sessions.
+- **Projects** — `＋ New project` plus your old projects. Opening one swaps the menu to **Sessions · Files · Settings · Back**:
+  *Sessions* = new/old sessions, *Files* = browse, view and edit (uses `$EDITOR`, falls back to nano/vim), *Settings* = project info, git, tests, processes, rename, remove.
+- **Settings** (global) — AI provider, AI model, API keys, web search, agent/UI options, reset, hard reset, help.
+
+Chats and sessions print below the boxes like a terminal: `❯` for you, `◆ codedroid` for replies, one collapsed
+`[✓] tool  target` line per tool call.
 
 In a session just describe the task. CodeDroid plans subtasks, inspects the project, writes/edits files, runs
 commands and tests, reads errors, fixes and retries, then reports. **Ctrl+C** cancels a run.
@@ -68,11 +83,11 @@ Data lives in `~/.codedroid` (DB, backups, prompt history); projects in `~/coded
 ### Background processes ("start the telegram bot")
 The agent has `start_process`, `stop_process`, `restart_process`, `list_processes` and `process_logs`. Processes run
 detached with a log file, are remembered in the database (so "stop the bot" still works after restarting CodeDroid),
-and are shown in *Project Manager → Background processes*. Starting one needs approval unless auto-approve is `all`.
+and are shown in *Projects → (project) → Settings → Background processes*. Starting one needs approval unless auto-approve is `all`.
 
 ### Other behaviour
 - **Reasoning** from models that expose it (`<think>` tags, NVIDIA `reasoning_content`, Gemini 2.5+ thoughts) is shown
-  in a dim panel; toggle with *Settings → Show reasoning*. It is never stored in conversation memory.
+  as dim `┆` lines; toggle with *Settings → Show reasoning*. It is never stored in conversation memory.
 - **Steps are unlimited by default** (`0`). Set any whole number in *Settings → Max steps per task*. *Max reply tokens*
   (default 8192) prevents long files being cut off mid tool call; if a reply is truncated the agent is told to split the work
   (`append_file`) and retries.
@@ -92,7 +107,7 @@ The suite covers the database, settings, tools, agent loop, every menu entry and
 **Provider integrations are tested only against mocked HTTP responses** (request shape, SSE streaming, model
 listing, 401/429/5xx handling, retries). They have **not** been exercised against the live NVIDIA or Gemini
 services, because no credentials were available. The default model IDs are reasonable guesses; use
-*Select AI Model* to discover what your key can access. Tavily was likewise tested with mocks only.
+*Settings → AI model* to discover what your key can access. Tavily was likewise tested with mocks only.
 
 The agent uses a text protocol (fenced `tool` JSON blocks) rather than native function calling, so any chat model
 works, but weaker models may format calls poorly; malformed calls are fed back and retried within the retry limit.

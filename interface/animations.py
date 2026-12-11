@@ -6,6 +6,7 @@ import textwrap
 import time
 from contextlib import contextmanager
 
+from rich.align import Align
 from rich.console import Console, Group
 from rich.live import Live
 from rich.panel import Panel
@@ -15,7 +16,7 @@ from rich.text import Text
 
 from core.executor import split_think
 
-from .theme import BANNER, BANNER_COLORS, BLUE, CYAN, DIM, MAGENTA, gradient
+from .theme import BLUE, CYAN, DIM, EDGE, GREY, MAGENTA, WHITE, banner_art, banner_text, gradient
 
 GLITCH = "▒░▓█▌▐╳#%&@"
 
@@ -23,25 +24,25 @@ GLITCH = "▒░▓█▌▐╳#%&@"
 def boot_sequence(console: Console, steps: list[tuple[str, callable]], version: str, tagline: str,
                   animate: bool = True) -> None:
     """Glitch-reveal the banner, then run init steps under a progress bar."""
+    art, shades = banner_art(min(console.size.width, 140), console.size.height)
     if animate and console.is_terminal:
         import random
         rnd = random.Random(7)
         with Live(console=console, refresh_per_second=24, transient=True) as live:
             for frame in range(7):
                 lines = Text()
-                for line, color in zip(BANNER, BANNER_COLORS):
+                for line, shade in zip(art, shades):
                     shown = "".join(
                         ch if (ch == " " or rnd.random() < (frame + 1) / 7) else rnd.choice(GLITCH) for ch in line)
-                    lines.append(shown + "\n", style=f"bold {color}")
-                live.update(lines)
+                    lines.append(shown + "\n", style=f"bold {shade}")
+                live.update(Align.center(lines))
                 time.sleep(0.07)
-    from .theme import banner_text
-    console.print(banner_text(), end="")
-    console.print(gradient(f" v{version} · {tagline}"))
+    console.print(Align.center(banner_text(console.size.width, console.size.height)), end="")
+    console.print(Align.center(gradient(f"v{version} · {tagline}")))
     console.print()
 
     progress = Progress(SpinnerColumn(style=MAGENTA), TextColumn("[cd.cyan]{task.description}"),
-                        BarColumn(bar_width=18, complete_style=CYAN, finished_style=BLUE, style="#1b2540"),
+                        BarColumn(bar_width=18, complete_style=WHITE, finished_style=GREY, style="#2a2a2a"),
                         TimeElapsedColumn(), console=console, transient=False)
     with progress:
         task = progress.add_task("", total=len(steps))

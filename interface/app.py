@@ -1,8 +1,10 @@
 """CodeDroid interactive application: main menu, sub-menus, slash commands, chat loop."""
 from __future__ import annotations
 
+import os
 import re
 import shutil
+import subprocess
 import time
 from pathlib import Path
 
@@ -22,23 +24,18 @@ from tools.project import inspect_project
 
 from .animations import boot_sequence, thinking
 from .runner import AgentRunner
-from .theme import BLUE, CYAN, DIM, GREEN, MAGENTA, PT_STYLE, RED, YELLOW
-from .ui import UI
+from .theme import DIM, EDGE, GREEN, GREY, PT_STYLE, RED, WHITE, YELLOW
+from .ui import UI, justify
 
-MAIN_MENU = [
-    ("New Coding Session", "start the agent"),
-    ("Create Project", "new workspace"),
-    ("Open Project", "switch / resume"),
-    ("Select AI Provider", "NVIDIA NIM · Gemini"),
-    ("Select AI Model", "discover or type an ID"),
-    ("Web Research", "search the web"),
-    ("Project Manager", "files · git · tests · processes"),
-    ("Conversation History", "resume sessions"),
-    ("Settings", "agent · UI · API keys · reset"),
-    ("Help", "commands & shortcuts"),
-    ("Exit", ""),
-]
-MAIN_ICONS = ["▶", "＋", "▤", "◈", "◉", "⌕", "☰", "↺", "⚙", "?", "⏻"]
+HOME_MENU = [("Chat", "quick conversations"), ("Projects", "workspaces, sessions, files"),
+             ("Settings", "provider, model, keys, search"), ("Exit", "")]
+MAIN_MENU = HOME_MENU                     # kept for older imports
+HOME_LABELS = [m[0] for m in HOME_MENU]
+PROJECT_MENU = [("Sessions", "old and new"), ("Files", "browse and edit"), ("Settings", "this project"),
+                ("Back", "")]
+PROJECT_LABELS = [m[0] for m in PROJECT_MENU]
+SCRATCH = "scratch"                       # workspace that backs the Chat section
+HIDDEN_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".mypy_cache", ".pytest_cache"}
 
 SLASH_COMMANDS = {
     "/help": "show help", "/model": "switch model  (/model <id>)", "/provider": "switch provider  (/provider <name>)",
@@ -47,14 +44,17 @@ SLASH_COMMANDS = {
     "/ps": "list background processes", "/start": "start a background process  (/start <name> [command])",
     "/stop": "stop a background process  (/stop <name>|all)", "/logs": "show process output  (/logs <name>)",
     "/tasks": "show plan & progress", "/status": "show provider/model/project", "/git": "git status",
-    "/new": "start a fresh session", "/clear": "clear the screen", "/menu": "back to main menu",
+    "/new": "start a fresh session", "/clear": "clear the screen", "/menu": "back to the home menu", "/exit": "leave this chat",
     "/quit": "exit CodeDroid",
 }
 
 HELP_MD = """\
 ## Moving around
-**↑/↓** (or `j`/`k`) move, **Enter** selects, **number keys** jump, **Esc / q** goes back.
-Each screen has its own colour and frame; the title bar shows where you are (e.g. *Main ▸ Settings*).
+The home screen is a 2x2 menu: **Chat · Projects · Settings · Exit**. Use the arrow keys (or `h j k l`), **Enter**,
+the number keys, or just tap a cell. **Esc / q** goes back one level.
+- **Chat** — old chats and a *New chat* button (a scratch workspace).
+- **Projects** — old projects and *New project*. Open one for **Sessions · Files · Settings · Back**.
+- **Settings** — global: provider, model, API keys, web search, agent options, reset, help.
 
 ## In a coding session
 Type a request in plain English, e.g. *"create a flask todo app with tests"*. CodeDroid plans, writes files,
@@ -141,24 +141,32 @@ class CodeDroidApp:
         self.providers.refresh()
 
     def _status_lines(self) -> list[Text]:
+        """Two status lines under the banner: AI + clock, then project + key / process state."""
+        width = min(self.ui.console.size.width, 140)
         prov = self.providers.current
         model = self.providers.current_model()
-        width = max(self.ui.console.size.width - 14, 16)
-        model = model if len(model) <= width else "…" + model[-(width - 1):]
-        l1 = Text.assemble(("AI       ", DIM), (prov.label, f"bold {CYAN}"), ("  ·  ", DIM), (model, CYAN))
-        if self.project:
-            l2 = Text.assemble(("Project  ", DIM), (self.project["name"], f"bold {MAGENTA}"),
-                               ("  " + short_path(self.project["path"], width - len(self.project["name"])), DIM))
+        room = max(width - 40, 12)
+        model = model if len(model) <= room else "…" + model[-(room - 1):]
+        l1 = Text.assemble(("[◉] ", GREY), (prov.label, f"bold {WHITE}"), ("  ·  ", DIM), (model, GREY))
+        clock = Text(time.strftime("%I:%M %p · %Y-%b-%a"), style=DIM)
+        if self.project and self.project["name"] != SCRATCH:
+            where = short_path(self.project["path"], max(width - len(self.project["name"]) - 44, 8))
+            l2 = Text.assemble(("[▤] ", GREY), (self.project["name"], f"bold {WHITE}"), ("  " + where, DIM))
         else:
-            l2 = Text.assemble(("Project  ", DIM), ("none — create or open one", YELLOW))
-        keys = Text("Keys     ", style=DIM)
+            l2 = Text.assemble(("[▤] ", GREY), ("no project open", DIM))
+        keys = Text()
         for k in KEY_NAMES:
             ok = bool(get_key(k))
             keys.append(f"{k.split('_')[0].lower()} {'●' if ok else '○'}  ", style=GREEN if ok else YELLOW)
         n = running_count(self.db)
         if n:
-            keys.append(f"⚙ {n} running", style=f"bold {GREEN}")
-        return [l1, l2, keys]
+            keys.append(f"⚙ {n}", style=f"bold {GREEN}")
+        return [justify(l1, clock, width), justify(l2, keys, width)]
+
+    def _home_screen(self, active: int | None = None, banner: bool = True, crumbs: list[str] | None = None):
+        """Banner + status + (static) 2x2 menu with `active` inverted. The panel goes underneath."""
+        menu = ("MENU", HOME_LABELS, active) if active is not None else None
+        return self.ui.begin_screen("home", crumbs or ["Home"], self._status_lines(), banner=banner, menu=menu)
 
     # ================================================================ boot
     def boot(self):
@@ -175,27 +183,24 @@ class CodeDroidApp:
     # ================================================================ main loop
     def run(self):
         self.boot()
-        actions = [self.new_session, self.create_project, self.open_project, self.select_provider,
-                   self.select_model, self.web_research, self.project_manager, self.history_menu,
-                   self.settings_menu, self.show_help]
+        sections = [self.chat_panel, self.projects_panel, self.settings_menu]
+        exit_idx = len(HOME_MENU) - 1
         last = 0
         while True:
             if self.ui.eof:
                 return
-            accent = self.ui.begin_screen("main", ["CodeDroid", "Main menu"], self._status_lines(),
-                                          tagline=f"v{VERSION} · {TAGLINE}")
-            idx = self.ui.select("What would you like to do?", MAIN_MENU, default=last, accent=accent,
-                                 cancel_value=len(MAIN_MENU) - 1, icons=MAIN_ICONS)
+            self._home_screen()
+            idx = self.ui.grid_select("MENU", HOME_MENU, default=last, cancel_value=exit_idx)
             if self.ui.eof:
                 return
-            if idx is None or idx == len(MAIN_MENU) - 1:
+            if idx is None or idx == exit_idx:
                 if self.ui.confirm("Exit CodeDroid?", default=True):
                     self._goodbye()
                     return
                 continue
             last = idx
             try:
-                result = actions[idx]()
+                result = sections[idx]()
             except KeyboardInterrupt:
                 self.ui.warn("Interrupted.")
                 result = None
@@ -211,7 +216,7 @@ class CodeDroidApp:
         if n:
             self.ui.print(Text(f"{n} background process(es) keep running. Manage them in Project Manager → Processes.",
                                style=DIM))
-        self.ui.print(Text("Goodbye. Build. Execute. Evolve.", style=f"bold {MAGENTA}"))
+        self.ui.print(Text("Goodbye. Build. Execute. Evolve.", style=f"bold {WHITE}"))
 
     # ================================================================ projects
     def _projects_root(self) -> Path:
@@ -220,7 +225,7 @@ class CodeDroidApp:
 
     def create_project(self, name: str | None = None, description: str | None = None) -> dict | None:
         if name is None:
-            self.ui.begin_screen("project", ["Main menu", "Create project"], self._status_lines())
+            self.ui.begin_screen("project", ["Projects", "New project"], self._status_lines())
             name = self.ui.ask("Project name")
         if not name:
             return None
@@ -258,9 +263,9 @@ class CodeDroidApp:
                 if self.ui.confirm("Create one now?", default=True):
                     return self.create_project()
                 return None
-            self.ui.begin_screen("project", ["Main menu", "Open project"], self._status_lines())
+            self.ui.begin_screen("project", ["Projects", "Open project"], self._status_lines())
             opts = [(p["name"], f"{fmt_time(p['last_opened'])} · {short_path(p['path'], 30)}") for p in projects]
-            idx = self.ui.select("Which project?", opts, accent=MAGENTA)
+            idx = self.ui.select("Which project?", opts, accent=WHITE)
             if idx is None:
                 return None
             p = projects[idx]
@@ -274,47 +279,27 @@ class CodeDroidApp:
         if latest and name is None and offer_chat:
             idx = self.ui.select(f"Last session: “{latest['title'] or 'untitled'}” ({fmt_time(latest['updated_at'])})",
                                  ["Resume last session", "Start a new session", "Just open the project"],
-                                 cancel_value=2, accent=MAGENTA)
+                                 cancel_value=2, accent=WHITE)
             if idx == 0:
                 return self._start_chat(latest["id"]) or p
             if idx == 1:
                 return self._start_chat(self._new_session_id()) or p
         return p
 
-    def _ensure_project(self) -> dict | None:
-        if self.project:
-            return self.project
-        projects = self.db.list_projects()
-        opts = [(p["name"], short_path(p["path"], 34)) for p in projects] + \
-               [("＋ Create new project", ""), ("Scratch workspace", "quick experiments")]
-        self.ui.begin_screen("project", ["Main menu", "New session"], self._status_lines())
-        idx = self.ui.select("Which project is this session for?", opts, accent=MAGENTA)
-        if idx is None:
-            return None
-        if idx < len(projects):
-            self.project = projects[idx]
-            self.db.touch_project(self.project["id"])
-        elif idx == len(projects):
-            return self.create_project()
-        else:
-            self.project = self.db.get_project("scratch") or self._make_scratch()
-        return self.project
-
-    def _make_scratch(self) -> dict:
-        path = self._projects_root() / "scratch"
+    def _scratch_project(self) -> dict:
+        """The hidden workspace behind the Chat section."""
+        p = self.db.get_project(SCRATCH)
+        if p:
+            return p
+        path = self._projects_root() / SCRATCH
         path.mkdir(parents=True, exist_ok=True)
-        pid = self.db.create_project("scratch", str(path), "Scratch workspace")
-        return self.db.get_project(pid)
+        return self.db.get_project(self.db.create_project(SCRATCH, str(path), "Scratch workspace"))
 
     # ================================================================ sessions
-    def _new_session_id(self) -> int:
-        return self.db.create_session(self.project["id"] if self.project else None,
+    def _new_session_id(self, project: dict | None = None) -> int:
+        project = project or self.project
+        return self.db.create_session(project["id"] if project else None,
                                       self.providers.current_name, self.providers.current_model())
-
-    def new_session(self):
-        if not self._ensure_project():
-            return None
-        return self._start_chat(self._new_session_id())
 
     def _start_chat(self, session_id: int):
         self.session_id = session_id
@@ -329,6 +314,221 @@ class CodeDroidApp:
                 continue
             self.ui.dirty = False
             return result
+
+    # ================================================================ navigation panels
+    @staticmethod
+    def _session_row(s: dict, with_project: bool = False) -> tuple[str, str]:
+        hint = f"{s['n_messages']} msgs · {fmt_time(s['updated_at'])}"
+        if with_project:
+            hint = f"{s['project_name'] or '-'} · " + hint
+        return ((s["title"] or "untitled")[:60], hint)
+
+    def _open_chat_session(self, project: dict, session_id: int):
+        """Run a chat in `project`, restoring whatever project was open before."""
+        before = self.project
+        self.project = project
+        self.db.touch_project(project["id"])
+        try:
+            return self._start_chat(session_id)
+        finally:
+            if project["name"] == SCRATCH:
+                self.project = before
+
+    def chat_panel(self):
+        """Chat: [+ New chat] and the old chats (sessions of the scratch workspace)."""
+        scratch = self._scratch_project()
+        before = self.project
+        try:
+            while True:
+                sessions = self.db.list_sessions(scratch["id"], limit=60)
+                if not sessions:
+                    self.ui.flash("No chats yet. Start one below.", "info")
+                self.ui.begin_screen("chat", ["Home", "Chat"], self._status_lines(), banner=True,
+                                     menu=("MENU", HOME_LABELS, 0))
+                opts = [("＋ New chat", "start a conversation")] + [self._session_row(s) for s in sessions] \
+                    + [("⌕ All conversations", "every project")]
+                idx = self.ui.select("Chats", opts, cancel_value=None)
+                if idx is None:
+                    return None
+                if idx == len(opts) - 1:
+                    result = self.history_menu()
+                elif idx == 0:
+                    result = self._open_chat_session(scratch, self._new_session_id(scratch))
+                else:
+                    result = self._session_actions(sessions[idx - 1])[1]
+                self.project = before
+                if result in ("quit", "home"):
+                    return result
+        finally:
+            self.project = before
+
+    def projects_panel(self):
+        """Projects: [+ New project] and the old projects. Opening one shows its own menu."""
+        while True:
+            projects = [p for p in self.db.list_projects() if p["name"] != SCRATCH]
+            if not projects:
+                self.ui.flash("No projects yet. Create one below.", "info")
+            self.ui.begin_screen("project", ["Home", "Projects"], self._status_lines(), banner=True,
+                                 menu=("MENU", HOME_LABELS, 1))
+            opts = [("＋ New project", "create a workspace")] + \
+                   [(p["name"], f"{fmt_time(p['last_opened'])} · {short_path(p['path'], 28)}") for p in projects]
+            idx = self.ui.select("Projects", opts, cancel_value=None)
+            if idx is None:
+                return None
+            if idx == 0:
+                p = self.create_project()
+                if not p:
+                    continue
+            else:
+                p = projects[idx - 1]
+                if not Path(p["path"]).is_dir():
+                    Path(p["path"]).mkdir(parents=True, exist_ok=True)
+                self.project = p
+                self.db.touch_project(p["id"])
+            result = self.project_home()
+            if result in ("quit", "home"):
+                return result
+
+    def project_home(self):
+        """Inside a project: Sessions · Files · Settings · Back, each with its own panel."""
+        last = 0
+        back = len(PROJECT_MENU) - 1
+        panels = [self.sessions_panel, self.files_panel, self.project_manager]
+        while True:
+            if self.ui.eof or not self.project:
+                return None
+            self.ui.begin_screen("project", ["Projects", self.project["name"]], self._status_lines(), banner=True)
+            idx = self.ui.grid_select(f"PROJECT · {self.project['name']}", PROJECT_MENU, default=last,
+                                      cancel_value=back)
+            if idx is None or idx == back:
+                return None
+            last = idx
+            result = panels[idx]()
+            if result in ("quit", "home"):
+                return result
+
+    def _project_screen(self, active: int, crumb: str):
+        """Banner + the project menu grid with `active` inverted, for the panels inside a project."""
+        self.ui.begin_screen("project", ["Projects", self.project["name"], crumb], self._status_lines(), banner=True,
+                             menu=(f"PROJECT · {self.project['name']}", PROJECT_LABELS, active))
+
+    def sessions_panel(self):
+        """Project → Sessions: [+ New session] and the old sessions of this project."""
+        while True:
+            sessions = self.db.list_sessions(self.project["id"], limit=60)
+            if not sessions:
+                self.ui.flash("No sessions yet. Start one below.", "info")
+            self._project_screen(0, "Sessions")
+            opts = [("＋ New session", "start the agent")] + [self._session_row(s) for s in sessions]
+            idx = self.ui.select("Sessions", opts, cancel_value=None)
+            if idx is None:
+                return None
+            if idx == 0:
+                result = self._open_chat_session(self.project, self._new_session_id(self.project))
+            else:
+                result = self._session_actions(sessions[idx - 1])[1]
+            if result in ("quit", "home"):
+                return result
+
+    # ---- files
+    def files_panel(self):
+        """Project → Files: browse the project tree; open a file to view or edit it."""
+        root = Path(self.project["path"]).resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        cur = root
+        while True:
+            try:
+                entries = sorted((e for e in cur.iterdir() if e.name not in HIDDEN_DIRS),
+                                 key=lambda e: (not e.is_dir(), e.name.lower()))
+            except OSError as e:
+                self.ui.flash(f"Cannot read folder: {e}", "error")
+                cur = root
+                continue
+            rel = "/" if cur == root else "/" + str(cur.relative_to(root)) + "/"
+            self._project_screen(1, "Files")
+            opts = [("＋ New file", "create and edit")]
+            if cur != root:
+                opts.append(("↰ ..", "up one folder"))
+            for e in entries:
+                if e.is_dir():
+                    opts.append((e.name + "/", "folder"))
+                else:
+                    try:
+                        size = f"{e.stat().st_size:,} B"
+                    except OSError:
+                        size = ""
+                    opts.append((e.name, size))
+            idx = self.ui.select(f"Files {rel}", opts, cancel_value=None)
+            if idx is None:
+                if cur == root:
+                    return None
+                cur = cur.parent
+                continue
+            if idx == 0:
+                name = self.ui.ask("New file name (relative to this folder)")
+                target = self._safe_join(root, cur, name) if name else None
+                if name and not target:
+                    self.ui.error("That path is outside the project.")
+                elif target:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.touch(exist_ok=True)
+                    self._edit_file(target)
+                continue
+            if cur != root and idx == 1:
+                cur = cur.parent
+                continue
+            entry = entries[idx - (2 if cur != root else 1)]
+            if entry.is_dir():
+                cur = entry.resolve()
+            else:
+                self._file_actions(entry)
+
+    @staticmethod
+    def _safe_join(root: Path, cur: Path, name: str) -> Path | None:
+        target = (cur / name).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError:
+            return None
+        return target
+
+    def _file_actions(self, path: Path):
+        idx = self.ui.select(path.name, ["View", "Edit", "Back"], cancel_value=2)
+        if idx == 0:
+            self._view_file(path)
+        elif idx == 1:
+            self._edit_file(path)
+
+    def _view_file(self, path: Path, max_lines: int = 400):
+        from rich.syntax import Syntax
+        try:
+            data = path.read_bytes()
+        except OSError as e:
+            self.ui.error(str(e))
+            return
+        if b"\0" in data[:4096]:
+            self.ui.warn("Binary file, not shown.")
+            return
+        text = data.decode("utf-8", "replace")
+        lines = text.splitlines()
+        shown = "\n".join(lines[:max_lines])
+        self.ui.panel(Syntax(shown, Syntax.guess_lexer(path.name, shown), line_numbers=True, word_wrap=True,
+                             theme="monokai"), path.name)
+        if len(lines) > max_lines:
+            self.ui.info(f"Showing the first {max_lines} of {len(lines)} lines.")
+        self.ui.pause()
+        self.ui.dirty = False
+
+    def _edit_file(self, path: Path):
+        editor = os.environ.get("EDITOR") or next((e for e in ("nano", "micro", "vim", "vi") if shutil.which(e)), None)
+        if not editor or not self.ui.interactive:
+            self.ui.warn("No editor found. Install one (pkg install nano) or set $EDITOR; the agent can edit files too.")
+            return
+        try:
+            subprocess.run([*editor.split(), str(path)], check=False)
+        except OSError as e:
+            self.ui.error(f"Could not start {editor}: {e}")
+        self.ui.dirty = False
 
     # ================================================================ chat
     def _prompt_message(self):
@@ -433,10 +633,11 @@ class CodeDroidApp:
 
     def _chat_loop(self, session_id: int) -> str:
         self.session_id = session_id
-        lines = self._status_lines()[:2]
+        lines = self._status_lines()
         lines.append(Text("Enter sends · pasted text stays together · / for commands · Ctrl+D leaves", style=DIM))
-        self.ui.begin_screen("chat", [f"Session #{session_id}", self.project["name"] if self.project else "no project"],
-                             lines)
+        name = self.project["name"] if self.project else "no project"
+        crumbs = ["Chat", f"#{session_id}"] if name == SCRATCH else ["Projects", name, f"Session #{session_id}"]
+        self.ui.begin_screen("chat", crumbs, lines)
         history = self.db.get_messages(session_id)
         if history:
             self.ui.info(f"Resumed — {len(history)} earlier messages. Last ones:")
@@ -451,7 +652,7 @@ class CodeDroidApp:
                 continue
             if text.startswith("/") and "\n" not in text:
                 action = self.handle_command(text)
-                if action in ("menu", "quit", "switch"):
+                if action in ("menu", "home", "quit", "switch"):
                     return action
                 continue
             if not self.project:
@@ -473,7 +674,7 @@ class CodeDroidApp:
             "/logs": lambda: self.cmd_logs(arg),
             "/tasks": self.show_tasks, "/status": self.show_status, "/git": self.cmd_git,
             "/new": self.cmd_new, "/clear": lambda: self.ui.console.clear(),
-            "/menu": lambda: "menu", "/exit": lambda: "menu", "/quit": lambda: "quit",
+            "/menu": lambda: "home", "/exit": lambda: "menu", "/quit": lambda: "quit",
         }
         fn = handlers.get(cmd)
         if not fn:
@@ -489,8 +690,8 @@ class CodeDroidApp:
         return None
 
     def show_help(self):
-        self.ui.begin_screen("main", ["CodeDroid", "Help"]) if not self._in_chat() else None
-        self.ui.panel(Markdown(HELP_MD), "CodeDroid Help", border=CYAN)
+        self.ui.begin_screen("main", ["Settings", "Help"]) if not self._in_chat() else None
+        self.ui.panel(Markdown(HELP_MD), "CodeDroid Help", border=WHITE)
         if not self._in_chat():
             self.ui.pause()
             self.ui.dirty = False
@@ -644,13 +845,13 @@ class CodeDroidApp:
             return None
         opts = [(r["name"], ("running · " if is_alive(r["pid"], r["ident"]) else "stopped · ") + r["command"][:34])
                 for r in rows]
-        idx = self.ui.select(title, opts, accent="#ff9f43")
+        idx = self.ui.select(title, opts, accent=WHITE)
         return None if idx is None else rows[idx]["name"]
 
     def processes_menu(self):
         while True:
             lines = self._project_card()
-            accent = self.ui.begin_screen("process", ["Main menu", "Project manager", "Background processes"], lines)
+            accent = self.ui.begin_screen("process", [self.project["name"] if self.project else "Project", "Settings", "Processes"], lines)
             opts = [("List", "what is running"), ("Start", "new or saved command"), ("Stop", ""),
                     ("Restart", ""), ("View logs", "latest output"), ("Back", "")]
             idx = self.ui.select("Servers, bots and other long-running programs", opts, accent=accent,
@@ -698,7 +899,7 @@ class CodeDroidApp:
             opts.append((p.label, ("key ● " if p.configured else "key ○ missing ") + f"· {self.providers.current_model(n)}"))
         cur = names.index(self.providers.current_name)
         if not self._in_chat():
-            self.ui.begin_screen("main", ["Main menu", "AI provider"], self._status_lines())
+            self.ui.begin_screen("main", ["Settings", "AI provider"], self._status_lines())
         idx = self.ui.select("Which AI provider?", opts, default=cur)
         if idx is None:
             return
@@ -709,7 +910,7 @@ class CodeDroidApp:
     def select_model(self):
         prov = self.providers.current
         if not self._in_chat():
-            self.ui.begin_screen("main", ["Main menu", "AI model"], self._status_lines())
+            self.ui.begin_screen("main", ["Settings", "AI model"], self._status_lines())
         if not prov.configured:
             self.ui.warn(f"{prov.key_env} not set — showing suggested models (discovery needs a key).")
             models, warn = list(prov.fallback_models), None
@@ -747,12 +948,12 @@ class CodeDroidApp:
                       [[i, r["title"][:70], r["url"][:60]] for i, r in enumerate(results, 1)], [3, 40, 40])
         for i, r in enumerate(results, 1):
             if r["snippet"]:
-                self.ui.print(Text.assemble((f"{i}. ", f"bold {CYAN}"), (r["snippet"][:220], DIM)))
+                self.ui.print(Text.assemble((f"{i}. ", f"bold {WHITE}"), (r["snippet"][:220], DIM)))
         return results, ctx
 
     def web_research(self):
         while True:
-            self.ui.begin_screen("main", ["Main menu", "Web research"], self._status_lines())
+            self.ui.begin_screen("main", ["Settings", "Web search"], self._status_lines())
             q = self.ui.ask("Research query (blank to go back)")
             if not q:
                 return
@@ -808,9 +1009,9 @@ class CodeDroidApp:
             code, out, _ = run_process("git rev-parse --abbrev-ref HEAD", p["path"], 5)
             branch = out.strip() if code == 0 else ""
         procs = running_count(self.db, p["id"], all_projects=False)
-        l1 = Text.assemble(("Project  ", DIM), (p["name"], f"bold {MAGENTA}"))
-        l2 = Text.assemble(("Folder   ", DIM), (short_path(p["path"], 40), CYAN))
-        l3 = Text.assemble(("Files    ", DIM), (str(info["files"]), CYAN),
+        l1 = Text.assemble(("Project  ", DIM), (p["name"], f"bold {WHITE}"))
+        l2 = Text.assemble(("Folder   ", DIM), (short_path(p["path"], 40), WHITE))
+        l3 = Text.assemble(("Files    ", DIM), (str(info["files"]), WHITE),
                            (f"   branch {branch}" if branch else "", DIM),
                            (f"   ⚙ {procs} running" if procs else "", f"bold {GREEN}"))
         return [l1, l2, l3]
@@ -835,7 +1036,7 @@ class CodeDroidApp:
         icons = ["ⓘ", "☰", "⇄", "✓", "⎇", "▶", "⚙", "✎", "−", "✖", "←"]
         needs_project = {0, 3, 4, 5, 6, 7, 8, 9}
         while True:
-            accent = self.ui.begin_screen("project", ["Main menu", "Project manager"], self._project_card())
+            accent = self.ui.begin_screen("project", [self.project["name"] if self.project else "Project", "Settings"], self._project_card())
             idx = self.ui.select("Manage the current project", opts, accent=accent, cancel_value=len(opts) - 1,
                                  icons=icons)
             if idx is None or idx == len(opts) - 1:
@@ -905,25 +1106,30 @@ class CodeDroidApp:
 
     # ================================================================ history
     def history_menu(self):
+        """Every saved conversation across projects."""
         while True:
             sessions = self.db.list_sessions(limit=40)
             if not sessions:
                 self.ui.info("No conversations yet.")
                 return None
             if not self._in_chat():
-                self.ui.begin_screen("history", ["Main menu", "History"],
-                                     [Text(f"{len(sessions)} saved conversation(s). Pick one to resume or inspect.", style=DIM)])
-            opts = [((s["title"] or "untitled")[:46],
-                     f"{s['project_name'] or '-'} · {s['n_messages']} msgs · {fmt_time(s['updated_at'])}") for s in sessions]
-            idx = self.ui.select("Conversations", opts, accent="#9d7bff")
+                self.ui.begin_screen("history", ["Chat", "All conversations"], self._status_lines(), banner=True,
+                                     menu=("MENU", HOME_LABELS, 0))
+            idx = self.ui.select("Conversations", [self._session_row(s, True) for s in sessions])
             if idx is None:
                 return None
-            s = sessions[idx]
+            resumed, result = self._session_actions(sessions[idx])
+            if resumed:
+                return result
+
+    def _session_actions(self, s: dict) -> tuple[bool, str | None]:
+        """Resume / view / delete one saved session. Returns (resumed, result of the chat)."""
+        while True:
             act = self.ui.select(f"#{s['id']} {s['title'] or 'untitled'}",
                                  ["Resume", "View transcript", "View agent actions", "Delete", "Back"],
-                                 cancel_value=4, accent="#9d7bff")
+                                 cancel_value=4)
             if act == 0:
-                return self._resume_session(s)
+                return True, self._resume_session(s)
             if act == 1:
                 self._show_transcript(self.db.get_messages(s["id"]))
                 self.ui.pause()
@@ -931,7 +1137,7 @@ class CodeDroidApp:
             elif act == 2:
                 runs = list(reversed(self.db.list_runs(s["id"], 40)))
                 self.ui.table("Agent actions", ["Step", "Tool", "OK", "Output"],
-                              [[r["step"], r["name"], "✔" if r["ok"] else "✘", (r["output"] or "")[:60].replace("\n", " ")]
+                              [[r["step"], r["name"], "✓" if r["ok"] else "✗", (r["output"] or "")[:60].replace("\n", " ")]
                                for r in runs] or [["-", "-", "-", "no actions recorded"]])
                 self.ui.pause()
                 self.ui.dirty = False
@@ -940,6 +1146,9 @@ class CodeDroidApp:
                 if self.session_id == s["id"]:
                     self.session_id = None
                 self.ui.flash("Conversation deleted.")
+                return False, None
+            else:
+                return False, None
 
     def _resume_session(self, s: dict):
         if s["project_id"]:
@@ -958,17 +1167,22 @@ class CodeDroidApp:
 
     def _show_transcript(self, msgs: list[dict]):
         from .ui import strip_tool_blocks
+        c = self.ui.console
         for m in msgs:
-            who, color = ("you", MAGENTA) if m["role"] == "user" else ("codedroid", CYAN)
             body = m["content"]
-            if m["role"] == "assistant":
+            if m["role"] == "user" and not body.startswith("Tool `"):
+                c.print(Text.assemble(("❯ ", f"bold {WHITE}"), (body[:900] + ("…" if len(body) > 900 else ""), WHITE)))
+            elif m["role"] == "assistant":
                 calls = len(re.findall(r"```tool", body))
                 body = strip_tool_blocks(body) or "(tool calls)"
                 if calls:
                     body += f"\n[{calls} tool call(s)]"
-            elif body.startswith("Tool `"):
-                who, color = "tool", BLUE
-            self.ui.panel(Text(body[:900] + ("…" if len(body) > 900 else "")), who, border=color)
+                c.print(Text("◆ codedroid", style=f"bold {GREY}"))
+                c.print(Text("  " + (body[:900] + ("…" if len(body) > 900 else "")).replace("\n", "\n  "), style=GREY))
+            else:
+                first = body.splitlines()[0] if body else ""
+                c.print(Text(f"[·] {first[:110]}", style=DIM))
+        self.ui.dirty = True
 
     # ================================================================ settings
     def _setting_display(self, key: str) -> str:
@@ -977,36 +1191,83 @@ class CodeDroidApp:
             return "unlimited" if v in ("0", "", None) else v
         return v
 
+    def _keys_summary(self) -> str:
+        return "  ".join(f"{k.split('_')[0].lower()} {'●' if get_key(k) else '○'}" for k in KEY_NAMES)
+
     def settings_menu(self):
+        """Global settings: provider, model, API keys, web search, agent/UI options, reset, help."""
+        n = len(SETTING_ROWS)
         while True:
-            extra = [("API keys", "set / check"), ("Reset settings", "back to defaults"),
-                     ("⚠ Hard reset", "erase EVERYTHING"), ("Back", "")]
-            opts = [(label, self._setting_display(key)) for key, label, _k, _r in SETTING_ROWS] + extra
-            accent = self.ui.begin_screen("settings", ["Main menu", "Settings"],
-                                          [Text("Pick a setting to change it. Changes apply immediately.", style=DIM)])
-            idx = self.ui.select("Settings", opts, accent=accent, cancel_value=len(opts) - 1)
-            n = len(SETTING_ROWS)
-            if idx is None or idx == len(opts) - 1:
+            head = [("AI provider", self.providers.current.label),
+                    ("AI model", self.providers.current_model()),
+                    ("API keys", self._keys_summary()),
+                    ("Web search", f"{self.settings.get('search.fallback')} · tavily "
+                                   f"{'●' if get_key('TAVILY_API_KEY') else '○'}")]
+            body = [(label, self._setting_display(key)) for key, label, _k, _r in SETTING_ROWS]
+            tail = [("Reset settings", "back to defaults"), ("⚠ Hard reset", "erase EVERYTHING"),
+                    ("Help", "commands & shortcuts")]
+            opts = head + body + tail
+            if not self._in_chat():
+                self.ui.begin_screen("settings", ["Home", "Settings"], self._status_lines(), banner=True,
+                                     menu=("MENU", HOME_LABELS, 2))
+            idx = self.ui.select("Settings", opts, cancel_value=None)
+            if idx is None:
                 return None
-            if idx < n:
-                self._edit_setting(SETTING_ROWS[idx])
-            elif idx == n:
+            h = len(head)
+            if idx == 0:
+                self.select_provider()
+            elif idx == 1:
+                self.select_model()
+            elif idx == 2:
                 self._api_keys_menu()
-            elif idx == n + 1:
+            elif idx == 3:
+                self.web_search_menu()
+            elif idx < h + n:
+                self._edit_setting(SETTING_ROWS[idx - h])
+            elif idx == h + n:
                 if self.ui.confirm("Reset all settings to defaults? (keys, projects and history are kept)", False):
                     for k in cfg.DEFAULT_SETTINGS:
                         self.db._exec("DELETE FROM preferences WHERE key=?", (k,))
                     self.providers.refresh()
                     self.ui.flash("Settings reset.")
-            elif idx == n + 2:
+            elif idx == h + n + 1:
                 if self.hard_reset_flow():
-                    return "menu"
+                    return "home"
+            else:
+                self.show_help()
+
+    def web_search_menu(self):
+        """Settings → Web search: run a search, pick the fallback engine, set the Tavily key."""
+        fallback = next(r for r in SETTING_ROWS if r[0] == "search.fallback")
+        while True:
+            opts = [("Search the web now", "results, summaries, read pages"),
+                    ("Fallback engine", self.settings.get("search.fallback")),
+                    ("Tavily API key", mask(get_key("TAVILY_API_KEY")))]
+            idx = self.ui.select("Web search", opts, cancel_value=None)
+            if idx is None:
+                return None
+            if idx == 0:
+                self.web_research()
+            elif idx == 1:
+                self._edit_setting(fallback)
+            else:
+                self._set_key("TAVILY_API_KEY")
+
+    def _set_key(self, name: str):
+        val = self.ui.ask(f"Paste {name} (input hidden, blank = cancel)", secret=True)
+        if val:
+            try:
+                path = cfg.save_key(name, val)
+                self.providers.refresh()
+                self.ui.flash(f"{name} saved to {short_path(str(path))}")
+            except (ValueError, OSError) as e:
+                self.ui.error(str(e))
 
     def _edit_setting(self, row):
         key, label, kind, spec = row
         if kind == "choice":
             cur = spec.index(self.settings.get(key)) if self.settings.get(key) in spec else 0
-            i = self.ui.select(label, spec, default=cur, accent=BLUE)
+            i = self.ui.select(label, spec, default=cur, accent=WHITE)
             if i is not None:
                 self.settings.set(key, spec[i])
                 self.ui.flash(f"{label} = {spec[i]}")
@@ -1032,20 +1293,12 @@ class CodeDroidApp:
     def _api_keys_menu(self):
         while True:
             opts = [(k, mask(get_key(k))) for k in KEY_NAMES] + [("Back", "")]
-            accent = self.ui.begin_screen("settings", ["Main menu", "Settings", "API keys"],
+            accent = self.ui.begin_screen("settings", ["Settings", "API keys"],
                                           [Text(f"Saved to {short_path(str(DATA_DIR / '.env'))} and kept across restarts.", style=DIM)])
             idx = self.ui.select("Choose a key to set or replace", opts, accent=accent, cancel_value=len(opts) - 1)
             if idx is None or idx == len(opts) - 1:
                 return
-            name = KEY_NAMES[idx]
-            val = self.ui.ask(f"Paste {name} (input hidden, blank = cancel)", secret=True)
-            if val:
-                try:
-                    path = cfg.save_key(name, val)
-                    self.providers.refresh()
-                    self.ui.flash(f"{name} saved to {short_path(str(path))}")
-                except (ValueError, OSError) as e:
-                    self.ui.error(str(e))
+            self._set_key(KEY_NAMES[idx])
 
     # ================================================================ hard reset
     def hard_reset_flow(self) -> bool:

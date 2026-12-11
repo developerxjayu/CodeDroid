@@ -1,48 +1,88 @@
-"""Cyberpunk theme: blue / cyan / magenta."""
+"""Monochrome terminal theme: white on black, greys for secondary text.
+
+Only status marks (ok / warning / error) keep a colour so they stay readable at a glance.
+"""
 from __future__ import annotations
 
 from rich.text import Text
 from rich.theme import Theme
 
-CYAN = "#00f0ff"
-BLUE = "#3d7bff"
-MAGENTA = "#ff2bd6"
-DIM = "#6b7a99"
-GREEN = "#2bff9c"
-RED = "#ff4d6d"
-YELLOW = "#ffd23f"
+WHITE = "#ffffff"
+GREY = "#a8a8a8"
+DIM = "#6e6e6e"
+EDGE = "#8a8a8a"          # box borders
+ACTIVE_BG = "#f2f2f2"     # inverted (selected) cell background
+
+# Legacy names kept so older imports keep working; all map onto the monochrome palette.
+CYAN = WHITE
+MAGENTA = WHITE
+BLUE = EDGE
+
+GREEN = "#7fd99a"
+RED = "#ff6b6b"
+YELLOW = "#e6c34a"
 
 RICH_THEME = Theme({
-    "cd.cyan": f"bold {CYAN}",
-    "cd.blue": f"bold {BLUE}",
-    "cd.magenta": f"bold {MAGENTA}",
+    "cd.cyan": f"bold {WHITE}",
+    "cd.blue": f"bold {EDGE}",
+    "cd.magenta": f"bold {WHITE}",
     "cd.dim": DIM,
     "cd.ok": f"bold {GREEN}",
     "cd.err": f"bold {RED}",
     "cd.warn": f"bold {YELLOW}",
-    "cd.title": f"bold {CYAN}",
-    "cd.user": f"bold {MAGENTA}",
-    "cd.agent": f"bold {CYAN}",
-    "cd.tool": f"bold {BLUE}",
+    "cd.title": f"bold {WHITE}",
+    "cd.user": f"bold {WHITE}",
+    "cd.agent": f"bold {GREY}",
+    "cd.tool": f"bold {EDGE}",
 })
 
-BANNER = [
+# ---------------------------------------------------------------- banner art
+_FONT = {
+    "C": [" ████", "█    ", "█    ", "█    ", " ████"],
+    "O": [" ███ ", "█   █", "█   █", "█   █", " ███ "],
+    "D": ["████ ", "█   █", "█   █", "█   █", "████ "],
+    "E": ["█████", "█    ", "████ ", "█    ", "█████"],
+    "R": ["████ ", "█   █", "████ ", "█  █ ", "█   █"],
+    "I": ["█████", "  █  ", "  █  ", "  █  ", "█████"],
+}
+NAME = "CODEDROID"
+
+
+def _big(text: str = NAME, gap: int = 1) -> list[str]:
+    return [(" " * gap).join(_FONT[ch][r] for ch in text) for r in range(5)]
+
+
+BANNER_BIG = _big()                                   # 5 rows, 53 columns
+BANNER = [                                            # 3 rows, 27 columns (narrow screens)
     " ╔═╗╔═╗╔╦╗╔═╗╔╦╗╦═╗╔═╗╦╔╦╗",
     " ║  ║ ║ ║║║╣  ║║╠╦╝║ ║║ ║║",
     " ╚═╝╚═╝═╩╝╚═╝═╩╝╩╚═╚═╝╩═╩╝",
 ]
-BANNER_COLORS = [CYAN, BLUE, MAGENTA]
+BANNER_BIG_SHADES = ["#ffffff", "#ececec", "#cfcfcf", "#b0b0b0", "#8e8e8e"]
+BANNER_SHADES = ["#ffffff", "#cfcfcf", "#9a9a9a"]
+BANNER_COLORS = BANNER_SHADES
 
 
-def banner_text() -> Text:
+def banner_art(width: int, height: int = 40) -> tuple[list[str], list[str]]:
+    """Pick the largest art that fits a panel of `width` columns: (lines, one shade per line)."""
+    inner = width - 6                                  # border + padding
+    if inner >= len(BANNER_BIG[0]) and height >= 28:
+        return BANNER_BIG, BANNER_BIG_SHADES
+    if inner >= len(BANNER[0]):
+        return BANNER, BANNER_SHADES
+    return [NAME], [WHITE]
+
+
+def banner_text(width: int = 80, height: int = 40) -> Text:
+    lines, shades = banner_art(width, height)
     t = Text()
-    for line, color in zip(BANNER, BANNER_COLORS):
-        t.append(line + "\n", style=f"bold {color}")
+    for line, shade in zip(lines, shades):
+        t.append(line + "\n", style=f"bold {shade}")
     return t
 
 
-def gradient(text: str, colors=(CYAN, BLUE, MAGENTA)) -> Text:
-    """Spread a colour gradient over text, character by character."""
+def gradient(text: str, colors=(WHITE, GREY, DIM)) -> Text:
+    """Spread a white → grey fade over text, character by character."""
     out = Text()
     n = max(len(text) - 1, 1)
     stops = [tuple(int(c[i:i + 2], 16) for i in (1, 3, 5)) for c in colors]
@@ -55,27 +95,19 @@ def gradient(text: str, colors=(CYAN, BLUE, MAGENTA)) -> Text:
     return out
 
 
-# Each screen gets its own accent colour and frame so menus never look alike.
-SECTIONS = {
-    "main": {"accent": CYAN, "title": "MAIN MENU", "box": "DOUBLE"},
-    "project": {"accent": MAGENTA, "title": "PROJECT MANAGER", "box": "HEAVY"},
-    "settings": {"accent": BLUE, "title": "SETTINGS", "box": "ROUNDED"},
-    "history": {"accent": "#9d7bff", "title": "HISTORY", "box": "SQUARE"},
-    "process": {"accent": "#ff9f43", "title": "BACKGROUND PROCESSES", "box": "HEAVY"},
-    "danger": {"accent": RED, "title": "HARD RESET", "box": "HEAVY"},
-    "pick": {"accent": CYAN, "title": "", "box": "ROUNDED"},
-    "chat": {"accent": MAGENTA, "title": "SESSION", "box": "ROUNDED"},
-}
-
 PT_STYLE = {
-    "prompt": f"bold {MAGENTA}",
-    "title": f"bold {CYAN}",
-    "selected": f"bold {CYAN} reverse",
+    "prompt": f"bold {WHITE}",
+    "title": f"bold {WHITE}",
+    "selected": f"bold #000000 bg:{ACTIVE_BG}",
     "option": "",
+    "num": GREY,
     "hint": DIM,
-    "toolbar": f"bg:#101830 {CYAN}",
-    "toolbar.sep": f"bg:#101830 {MAGENTA}",
-    "bottom-toolbar": f"bg:#101830 {CYAN}",
-    "completion-menu.completion": f"bg:#101830 {CYAN}",
-    "completion-menu.completion.current": f"bg:{MAGENTA} #000000",
+    "edge": EDGE,
+    "cell": WHITE,
+    "cell.active": f"bold #000000 bg:{ACTIVE_BG}",
+    "toolbar": f"bg:#1c1c1c {GREY}",
+    "toolbar.sep": f"bg:#1c1c1c {DIM}",
+    "bottom-toolbar": f"bg:#1c1c1c {GREY}",
+    "completion-menu.completion": f"bg:#1c1c1c {GREY}",
+    "completion-menu.completion.current": f"bg:{ACTIVE_BG} #000000",
 }

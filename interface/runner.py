@@ -5,6 +5,8 @@ import json
 import textwrap
 from pathlib import Path
 
+from rich import box as rich_box
+from rich.padding import Padding
 from rich.panel import Panel
 from rich.text import Text
 
@@ -15,7 +17,7 @@ from providers.base import ProviderError
 from tools.base import ToolContext, default_registry
 
 from .animations import StreamView
-from .theme import BLUE, CYAN, DIM, GREEN, MAGENTA, RED, YELLOW
+from .theme import DIM, EDGE, GREEN, GREY, RED, WHITE, YELLOW
 from .ui import UI
 
 MAX_LIVE_LINES = 30
@@ -54,6 +56,7 @@ class AgentRunner:
         self._stream: StreamView | None = None
         self._live_lines = 0
         self._last_prose = ""
+        self._pending: dict | None = None
 
     # ---- approvals ---------------------------------------------------------
     def _approve(self, kind: str, summary: str, detail: str) -> bool:
@@ -93,15 +96,12 @@ class AgentRunner:
     def on_event(self, kind: str, p: dict):
         c = self.ui.console
         if kind == "status":
-            c.print(Text(f"◈ {p['text']}", style=f"bold {MAGENTA}"))
+            c.print(Text(f"[◈] {p['text']}", style=f"bold {GREY}"))
         elif kind == "plan":
             if len(p["tasks"]) >= 2:
-                body = Text()
+                c.print(Text("[▤] plan", style=f"bold {WHITE}"))
                 for i, t in enumerate(p["tasks"], 1):
-                    body.append(f"{i}. ", style=f"bold {MAGENTA}")
-                    body.append(t + ("\n" if i < len(p["tasks"]) else ""))
-                c.print(Panel(body, title=Text(" Plan ", style=f"bold {CYAN}"), title_align="left",
-                              border_style=BLUE, padding=(0, 1)))
+                    c.print(Text(f"    {i}. {t}", style=GREY))
         elif kind == "step":
             self._close_stream()
             self._stream = StreamView(c, enabled=self.settings.is_on("ui.stream"),
@@ -119,35 +119,50 @@ class AgentRunner:
             prose = strip_tool_blocks(p["text"])
             self._last_prose = prose
             if prose:
-                self.ui.console.print(Panel(self._md(prose), title=Text(" CodeDroid ", style=f"bold {CYAN}"),
-                                            title_align="left", border_style=CYAN, padding=(0, 1)))
+                self._say(prose)
         elif kind == "tool_call":
             self._live_lines = 0
-            c.print(Text.assemble(("⚙ ", f"bold {MAGENTA}"), (p["name"], f"bold {CYAN}"),
-                                  ("  " + brief(p["name"], p["args"]), DIM)))
+            self._pending = p
+            if p["name"] not in QUIET_TOOLS:          # commands stream output, so show the call right away
+                self._flush_call("·")
         elif kind == "tool_result":
             self._render_result(p)
         elif kind == "warning":
             self._close_stream()
-            c.print(Text(f"⚠ {p['text']}", style=f"bold {YELLOW}"))
+            c.print(Text(f"[!] {p['text']}", style=f"bold {YELLOW}"))
         elif kind == "error":
             self._close_stream()
             self.ui.error(p["text"])
 
+    def _say(self, prose: str):
+        """Assistant text, terminal style: a marker line, then plain markdown (no bubble)."""
+        self.ui.console.print(Text("◆ codedroid", style=f"bold {GREY}"))
+        self.ui.console.print(Padding(self._md(prose), (0, 0, 0, 2)))
+
+    def _flush_call(self, mark: str, style: str = DIM, note: str = ""):
+        """Print the pending tool call as one line: [mark] name  target  — note."""
+        p, self._pending = self._pending, None
+        if p:
+            line = Text.assemble((f"[{mark}] ", style), (p["name"], f"bold {WHITE}"),
+                                 ("  " + brief(p["name"], p["args"]), DIM))
+            if note:
+                line.append("  — " + note, style=DIM)
+            self.ui.console.print(line)
+
     def _show_reasoning(self, reasoning: str):
         if not reasoning or not self.settings.is_on("ui.show_reasoning"):
             return
-        width = max(self.ui.console.size.width - 6, 24)
+        width = max(self.ui.console.size.width - 8, 24)
         lines: list[str] = []
         for raw in reasoning.splitlines():
             lines.extend(textwrap.wrap(raw, width) or [""])
         lines = [l for l in lines if l.strip()]
         hidden = max(0, len(lines) - 14)
         shown = lines[-14:]
-        body = Text("\n".join(shown), style=f"italic {DIM}")
-        title = f" Reasoning{f' (+{hidden} earlier lines)' if hidden else ''} "
-        self.ui.console.print(Panel(body, title=Text(title, style=DIM), title_align="left",
-                                    border_style="#2c3a5c", padding=(0, 1)))
+        head = f"[…] reasoning{f' (+{hidden} earlier lines)' if hidden else ''}"
+        self.ui.console.print(Text(head, style=DIM))
+        for l in shown:
+            self.ui.console.print(Text("  ┆ " + l, style=f"italic {DIM}"))
 
     @staticmethod
     def _md(text: str):
@@ -159,10 +174,15 @@ class AgentRunner:
         lines = p["output"].splitlines()
         if p["ok"] and p["name"] in QUIET_TOOLS:
             first = next((l for l in lines if l.strip()), "ok")
-            c.print(Text(f"  ✔ {first[:110]}" + ("…" if len(first) > 110 else ""), style=DIM))
+            if self._pending:                       # one collapsed line per quiet tool
+                self._flush_call("✓", GREEN, first[:80] + ("…" if len(first) > 80 else ""))
+            else:
+                c.print(Text(f"  [✓] {first[:110]}" + ("…" if len(first) > 110 else ""), style=DIM))
             return
+        if self._pending:
+            self._flush_call("✓" if p["ok"] else "✗", GREEN if p["ok"] else RED)
         if self._live_lines and p["ok"] and p["name"] == "run_command" and self._live_lines <= MAX_LIVE_LINES:
-            c.print(Text(f"  ✔ {p['name']} finished" + (f" · {lines[-1].strip()[:60]}" if lines and lines[-1].startswith("[exit") else ""),
+            c.print(Text(f"  [✓] {p['name']} finished" + (f" · {lines[-1].strip()[:60]}" if lines and lines[-1].startswith("[exit") else ""),
                          style=DIM))
             return
         shown = lines[:12] if p["ok"] else lines[-12:]
@@ -172,8 +192,8 @@ class AgentRunner:
             shown.append(f"… ({len(lines) - 12} more lines sent to the agent)") if p["ok"] else shown.insert(
                 0, f"… ({len(lines) - 12} earlier lines sent to the agent)")
         color = GREEN if p["ok"] else RED
-        c.print(Panel(Text("\n".join(shown), style="#c7d3ee"), border_style=color, padding=(0, 1),
-                      title=Text(f" {'✔' if p['ok'] else '✘'} {p['name']} ", style=f"bold {color}"),
+        c.print(Panel(Text("\n".join(shown), style=GREY), border_style=EDGE, padding=(0, 1), box=rich_box.SQUARE,
+                      title=Text(f" [{'✓' if p['ok'] else '✗'}] {p['name']} ", style=f"bold {color}"),
                       title_align="left"))
 
     # ---- run ---------------------------------------------------------------
@@ -202,7 +222,7 @@ class AgentRunner:
             result = agent.run(request)
         except KeyboardInterrupt:
             self._close_stream()
-            self.ui.console.print(Text("■ Cancelled.", style=f"bold {YELLOW}"))
+            self.ui.console.print(Text("[!] cancelled", style=f"bold {YELLOW}"))
             return RunResult("cancelled", "Cancelled by user.")
         finally:
             self._close_stream()
@@ -211,6 +231,7 @@ class AgentRunner:
 
     def _report(self, r: RunResult):
         c = self.ui.console
+        self._flush_call("·")
         stats = f"{r.steps} step{'s' if r.steps != 1 else ''} · {r.tool_calls} tool call{'s' if r.tool_calls != 1 else ''}"
         if r.failures:
             stats += f" · {r.failures} failed"
@@ -219,19 +240,18 @@ class AgentRunner:
         if r.status == "finished":
             if r.chat:                                   # small talk / plain question: just the reply
                 if not r.shown and r.summary:
-                    c.print(Panel(self._md(r.summary), title=Text(" CodeDroid ", style=f"bold {CYAN}"),
-                                  title_align="left", border_style=CYAN, padding=(0, 1)))
+                    self._say(r.summary)
                 c.print()
                 return
             if r.shown:                                  # the final answer is already on screen
-                c.print(Text(f"✔ Done · {stats}", style=f"bold {GREEN}"))
+                c.print(Text(f"[✓] done · {stats}", style=f"bold {GREEN}"))
             else:
-                c.print(Panel(Text(r.summary), title=Text(" ✔ Done ", style=f"bold {GREEN}"), title_align="left",
-                              subtitle=Text(f" {stats} ", style=DIM), border_style=GREEN, padding=(0, 1)))
+                self._say(r.summary)
+                c.print(Text(f"[✓] done · {stats}", style=f"bold {GREEN}"))
             c.print()
             return
-        color, label = {"max_steps": (YELLOW, "Paused"), "aborted": (RED, "Stopped"), "error": (RED, "Failed"),
-                        "cancelled": (YELLOW, "Cancelled")}.get(r.status, (CYAN, r.status))
-        c.print(Panel(Text(r.summary), title=Text(f" {label} ", style=f"bold {color}"), title_align="left",
-                      subtitle=Text(f" {stats} ", style=DIM), border_style=color, padding=(0, 1)))
+        color, label = {"max_steps": (YELLOW, "paused"), "aborted": (RED, "stopped"), "error": (RED, "failed"),
+                        "cancelled": (YELLOW, "cancelled")}.get(r.status, (WHITE, r.status))
+        c.print(Text(f"[{'!' if color == YELLOW else '✗'}] {label} · {stats}", style=f"bold {color}"))
+        c.print(Padding(Text(r.summary, style=GREY), (0, 0, 0, 2)))
         c.print()

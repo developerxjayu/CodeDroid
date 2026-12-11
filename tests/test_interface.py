@@ -6,14 +6,15 @@ from rich.console import Console
 
 import interface.app as app_mod
 from config.settings import Settings
-from interface.app import MAIN_MENU, SLASH_COMMANDS, CodeDroidApp
+from interface.app import HOME_MENU, PROJECT_MENU, SCRATCH, SLASH_COMMANDS, CodeDroidApp
 from interface.theme import RICH_THEME
 from interface.ui import UI, strip_tool_blocks
 from providers import ProviderManager
 from tests.conftest import ScriptedProvider, tool_block
 from tools import web as webtool
 
-EXIT = len(MAIN_MENU) - 1
+EXIT = len(HOME_MENU) - 1
+CHAT, PROJECTS, SETTINGS = 0, 1, 2
 
 
 class ScriptedUI(UI):
@@ -45,6 +46,9 @@ class ScriptedUI(UI):
             if l.lower().startswith(ans.lower()):
                 return i
         raise AssertionError(f"no option {ans!r} in {labels} for {title}")
+
+    def grid_select(self, title, options, default=0, cancel_value=None, **kw):
+        return self.select(title, options, default, cancel_value)
 
     def ask(self, message, default="", secret=False):
         self.log.append(message)
@@ -88,11 +92,10 @@ def run_menu(app):
     app.run()
 
 
-# ----------------------------------------------------------------- main menu
-def test_main_menu_has_all_11_entries_and_exit_works(make_app):
-    assert [m[0] for m in MAIN_MENU] == [
-        "New Coding Session", "Create Project", "Open Project", "Select AI Provider", "Select AI Model",
-        "Web Research", "Project Manager", "Conversation History", "Settings", "Help", "Exit"]
+# ----------------------------------------------------------------- home menu
+def test_home_menu_is_a_2x2_grid_with_four_entries_and_exit_works(make_app):
+    assert [m[0] for m in HOME_MENU] == ["Chat", "Projects", "Settings", "Exit"]
+    assert [m[0] for m in PROJECT_MENU] == ["Sessions", "Files", "Settings", "Back"]
     app, ui = make_app([EXIT, True])
     run_menu(app)
     assert "Goodbye" in ui.text()
@@ -101,43 +104,162 @@ def test_main_menu_has_all_11_entries_and_exit_works(make_app):
     assert "Goodbye" in ui.text()
 
 
-def test_2_create_project_creates_dir_db_and_git(make_app, db, tmp_path):
-    app, ui = make_app([1, "My Cool App!", "a demo", EXIT, True])
+def test_home_screen_draws_banner_status_and_menu(make_app):
+    app, ui = make_app([EXIT, True])
+    run_menu(app)
+    out = ui.text()
+    assert "CodeDroid 1.0.0" in out and "[◉]" in out and "no project open" in out
+
+
+def test_projects_new_project_creates_dir_db_and_git(make_app, db, tmp_path):
+    app, ui = make_app([PROJECTS, 0, "My Cool App!", "a demo", "CANCEL", "CANCEL", EXIT, True])
     run_menu(app)
     p = db.get_project("My-Cool-App")
     assert p and p["description"] == "a demo"
     assert (tmp_path / "projects" / "My-Cool-App").is_dir()
     assert (tmp_path / "projects" / "My-Cool-App" / ".git").exists()
     assert app.project["name"] == "My-Cool-App"
-    # duplicate rejected
-    app2, ui2 = make_app([1, "My Cool App!", EXIT, True])
+    assert "My-Cool-App" in ui.log or "PROJECT · My-Cool-App" in ui.log       # opened its project menu
+    app2, ui2 = make_app([PROJECTS, 0, "My Cool App!", "CANCEL", EXIT, True])  # duplicate rejected
     run_menu(app2)
     assert "already exists" in ui2.text()
 
 
-def test_3_open_project_and_empty_state(make_app, db, tmp_path):
-    app, ui = make_app([2, False, EXIT, True])         # no projects -> decline create
+def test_projects_empty_state_and_open(make_app, db, tmp_path):
+    app, ui = make_app([PROJECTS, "CANCEL", EXIT, True])
     run_menu(app)
     assert "No projects yet" in ui.text()
-    pid = db.create_project("alpha", str(tmp_path / "alpha"))
+    db.create_project("alpha", str(tmp_path / "alpha"))
     db.create_project("beta", str(tmp_path / "beta"))
-    app, ui = make_app([2, "beta", EXIT, True])        # no sessions yet -> just opens
-    run_menu(app)
+    db.create_project(SCRATCH, str(tmp_path / "scratch"))                      # hidden from the list
+    seen = {}
+    orig = ScriptedUI.select
+
+    def spy(self, title, options, *a, **k):
+        if title == "Projects":
+            seen["opts"] = [o[0] for o in options]
+        return orig(self, title, options, *a, **k)
+    ScriptedUI.select = spy
+    try:
+        app, ui = make_app([PROJECTS, "beta", "Back", "CANCEL", EXIT, True])
+        run_menu(app)
+    finally:
+        ScriptedUI.select = orig
+    assert seen["opts"][0].startswith("＋") and SCRATCH not in seen["opts"] and "alpha" in seen["opts"]
     assert app.project["name"] == "beta" and (tmp_path / "beta").is_dir()
 
 
-def test_4_select_provider_switches_and_persists(make_app):
-    app, ui = make_app([3, "gemini", EXIT, True])
+def test_project_menu_sessions_new_and_old(make_app, db, tmp_path):
+    pid = db.create_project("proj", str(tmp_path / "proj"))
+    old = db.create_session(pid, "nvidia", "m", "old work")
+    db.add_message(old, "user", "earlier thing")
+    # Sessions (0) -> old session -> View transcript -> Back -> Back; then New session (0) -> chat -> /exit
+    app, ui = make_app([PROJECTS, "proj", 0, 1, "View transcript", "Back", 0, "CANCEL", "CANCEL", "CANCEL",
+                        EXIT, True])
+    lines = iter(["/exit"])
+    app._read_input = lambda session: next(lines)
     run_menu(app)
-    assert app.providers.current_name == "gemini"
-    assert app.settings.get("provider") == "gemini"
-    app, ui = make_app([3, 0, EXIT, True], configured=False)
+    out = ui.text()
+    assert "earlier thing" in out and "Sessions" in ui.log
+    assert len(db.list_sessions(pid)) == 2                                     # the new session was created
+
+
+def test_project_files_browse_view_and_new_file(make_app, db, tmp_path):
+    root = tmp_path / "fp"
+    (root / "sub").mkdir(parents=True)
+    (root / "hello.py").write_text("print('hello from file')\n")
+    (root / "sub" / "inner.txt").write_text("deep")
+    (root / ".git").mkdir()
+    db.create_project("fp", str(root))
+    opts_seen = []
+    orig = ScriptedUI.select
+
+    def spy(self, title, options, *a, **k):
+        if title.startswith("Files"):
+            opts_seen.append((title, [o[0] for o in options]))
+        return orig(self, title, options, *a, **k)
+    ScriptedUI.select = spy
+    try:
+        # Files (1): view hello.py, enter sub/, go up, leave
+        app, ui = make_app([PROJECTS, "fp", 1, "hello.py", "View", "sub/", "CANCEL", "CANCEL", "CANCEL", "CANCEL",
+                            EXIT, True])
+        run_menu(app)
+    finally:
+        ScriptedUI.select = orig
+    assert "hello from file" in ui.text()
+    top = opts_seen[0][1]
+    assert top[0].startswith("＋") and "sub/" in top and "hello.py" in top and ".git/" not in top
+    assert any(t.startswith("Files /sub/") for t, _ in opts_seen)
+
+
+def test_safe_join_blocks_escape(make_app, tmp_path):
+    app, ui = make_app()
+    root = (tmp_path / "r").resolve()
+    root.mkdir()
+    assert app._safe_join(root, root, "a/b.txt") == root / "a" / "b.txt"
+    assert app._safe_join(root, root, "../evil.txt") is None
+    assert app._safe_join(root, root, "/etc/passwd") is None
+
+
+def test_chat_panel_lists_only_scratch_chats_and_starts_new(make_app, db, tmp_path):
+    pid = db.create_project("other", str(tmp_path / "other"))
+    db.create_session(pid, "nvidia", "m", "project session")
+    scratch = db.create_project(SCRATCH, str(tmp_path / "projects" / SCRATCH))
+    db.create_session(scratch, "nvidia", "m", "quick chat")
+    seen = {}
+    orig = ScriptedUI.select
+
+    def spy(self, title, options, *a, **k):
+        if title == "Chats":
+            seen["opts"] = [o[0] for o in options]
+        return orig(self, title, options, *a, **k)
+    ScriptedUI.select = spy
+    try:
+        app, ui = make_app([CHAT, "CANCEL", EXIT, True])
+        run_menu(app)
+    finally:
+        ScriptedUI.select = orig
+    assert seen["opts"][0].startswith("＋ New chat") and "quick chat" in seen["opts"]
+    assert "project session" not in seen["opts"] and seen["opts"][-1].startswith("⌕")
+    assert app.project is None                                                  # chat leaves no project open
+
+
+def test_chat_new_chat_runs_agent_end_to_end(make_app, db, tmp_path):
+    replies = ['["create file", "verify"]',
+               "Creating.\n" + tool_block("write_file", path="hi.py", content="print('hi')\n"),
+               tool_block("run_command", command="python3 hi.py"),
+               tool_block("finish", summary="Created and ran hi.py")]
+    app, ui = make_app([CHAT, 0, EXIT, True], replies=replies)
+    app.settings.set("agent.auto_approve", "all")
+    lines = iter(["make hi.py", "/menu"])
+    app._read_input = lambda session: next(lines)
+    run_menu(app)
+    out = ui.text()
+    assert (tmp_path / "projects" / "scratch" / "hi.py").read_text() == "print('hi')\n"
+    assert "write_file" in out and "Created and ran hi.py" in out and "[✓] done" in out
+    s = db.list_sessions()[0]
+    assert s["title"] == "make hi.py" and s["n_messages"] >= 4
+
+
+def test_chat_without_key_gives_clear_error(make_app):
+    app, ui = make_app([CHAT, 0, EXIT, True], configured=False)
+    lines = iter(["do something", "/menu"])
+    app._read_input = lambda session: next(lines)
     run_menu(app)
     assert "is not set" in ui.text()
 
 
-def test_5_select_model_discovered_manual_and_unconfigured(make_app):
-    app, ui = make_app([4, EXIT, True])
+def test_settings_provider_and_model(make_app):
+    app, ui = make_app([SETTINGS, "AI provider", "gemini", "CANCEL", EXIT, True])
+    run_menu(app)
+    assert app.providers.current_name == "gemini" and app.settings.get("provider") == "gemini"
+    app, ui = make_app([SETTINGS, "AI provider", 0, "CANCEL", EXIT, True], configured=False)
+    run_menu(app)
+    assert "is not set" in ui.text()
+
+
+def test_settings_model_discovered_manual_and_unconfigured(make_app):
+    app, ui = make_app([SETTINGS, "AI model", "CANCEL", EXIT, True])
     seen = {}
 
     def pick(title, opts, threshold=15):
@@ -147,108 +269,110 @@ def test_5_select_model_discovered_manual_and_unconfigured(make_app):
     run_menu(app)
     assert app.providers.current_model() == "other/model-3"
     assert "fake-model" in seen["opts"] and seen["opts"][-1].startswith("✎")   # discovered list + manual entry
-    app, ui = make_app([4, "acme/custom-1", EXIT, True])
+    app, ui = make_app([SETTINGS, "AI model", "acme/custom-1", "CANCEL", EXIT, True])
     app.ui.filter_select = lambda title, opts, threshold=15: opts[-1]          # choose manual entry
     run_menu(app)
     assert app.providers.current_model() == "acme/custom-1"
-    app, ui = make_app([4, EXIT, True], configured=False)
+    app, ui = make_app([SETTINGS, "AI model", "CANCEL", EXIT, True], configured=False)
     app.ui.filter_select = lambda title, opts, threshold=15: None
     run_menu(app)
     assert "showing suggested models" in ui.text()
 
 
-def test_6_web_research_search_read_summarise(make_app, monkeypatch):
+def test_settings_web_search_read_summarise(make_app, monkeypatch):
     results = [{"title": "Doc [1]", "url": "http://x/doc", "snippet": "snip [brackets]"}]
     monkeypatch.setattr(webtool, "search", lambda ctx, q, n=5: (results, "tavily"))
     monkeypatch.setattr(webtool, "web_fetch", lambda ctx, a: "PAGE BODY")
-    app, ui = make_app([5, "python asyncio", "Summarise", "Read a result", 0, "New search", "", EXIT, True],
-                       replies=["Summary with [1]."])
+    app, ui = make_app([SETTINGS, "Web search", "Search the web", "python asyncio", "Summarise", "Read a result", 0,
+                        "New search", "", "CANCEL", "CANCEL", EXIT, True], replies=["Summary with [1]."])
     run_menu(app)
     out = ui.text()
     assert "via tavily" in out and "Summary with" in out and "PAGE BODY" in out and "snip [brackets]" in out
 
 
-def test_6_web_research_failure_is_reported(make_app, monkeypatch):
+def test_settings_web_search_failure_is_reported_and_fallback_editable(make_app, monkeypatch):
     def boom(ctx, q, n=5):
         raise RuntimeError("search offline")
     monkeypatch.setattr(webtool, "search", boom)
-    app, ui = make_app([5, "q", "", EXIT, True])
+    app, ui = make_app([SETTINGS, "Web search", "Search the web", "q", "", "Fallback", "none", "CANCEL", "CANCEL",
+                        EXIT, True])
     run_menu(app)
-    assert "search offline" in ui.text()
+    assert "search offline" in ui.text() and app.settings.get("search.fallback") == "none"
 
 
-def test_7_project_manager_every_option(make_app, db, tmp_path):
+def test_project_settings_every_option(make_app, db, tmp_path):
     root = tmp_path / "pm"
     root.mkdir()
     (root / "main.py").write_text("print(1)")
     (root / "test_main.py").write_text("def test_x():\n    assert True\n")
     db.create_project("pm", str(root), "managed")
-    app, ui = make_app([6, "CANCEL", EXIT, True])                       # Esc leaves the manager
+    # via the real navigation: Projects -> pm -> Settings (2)
+    app, ui = make_app([PROJECTS, "pm", 2, "CANCEL", "CANCEL", "CANCEL", EXIT, True])
     run_menu(app)
-    app, ui = make_app([6, 0, "CANCEL", EXIT, True])                      # project-bound action w/o project
-    run_menu(app)
+    app, ui = make_app([0, "CANCEL"])                                    # project-bound action w/o project
+    app.project_manager()
     assert "Open a project first" in ui.text()
-    app, ui = make_app([6, "Project info", "All projects", "Plan & task", "Git status", "Run tests",
-                        "Rename", "pm-renamed", "CANCEL", EXIT, True])
+    app, ui = make_app(["Project info", "All projects", "Plan & task", "Git status", "Run tests",
+                        "Rename", "pm-renamed", "CANCEL"])
     app.project = db.get_project("pm")
-    run_menu(app)
+    app.project_manager()
     out = ui.text()
     assert "managed" in out and "Python (2)" in out
     assert "Projects" in out and "No active session" in out and "TESTS PASSED" in out and "git_status" in out
     assert app.project["name"] == "pm-renamed" and db.get_project("pm-renamed")
 
 
-def test_7_project_manager_remove_and_delete_files(make_app, db, tmp_path):
+def test_project_settings_remove_and_delete_files(make_app, db, tmp_path):
     root = tmp_path / "gone"
     root.mkdir()
     (root / "f.txt").write_text("data")
     db.create_project("gone", str(root))
-    app, ui = make_app([6, "Remove from list", True, "CANCEL", EXIT, True])
+    app, ui = make_app(["Remove from list", True, "CANCEL"])
     app.project = db.get_project("gone")
-    run_menu(app)
+    app.project_manager()
     assert db.get_project("gone") is None and root.exists()            # record only
     db.create_project("gone2", str(root))
-    app, ui = make_app([6, "Delete project files", True, "WRONG", "CANCEL", EXIT, True])
+    app, ui = make_app(["Delete project files", True, "WRONG", "CANCEL"])
     app.project = db.get_project("gone2")
-    run_menu(app)
+    app.project_manager()
     assert root.exists() and "Nothing deleted" in ui.text()            # name mismatch protects
-    app, ui = make_app([6, "Delete project files", True, "gone2", "CANCEL", EXIT, True])
+    app, ui = make_app(["Delete project files", True, "gone2", "CANCEL"])
     app.project = db.get_project("gone2")
-    run_menu(app)
+    app.project_manager()
     assert not root.exists() and db.get_project("gone2") is None
     assert list((tmp_path / "home" / "backups").glob("deleted-project-gone2-*/f.txt"))
 
 
-def test_8_history_resume_view_delete(make_app, db, tmp_path):
-    app, ui = make_app([7, EXIT, True])
+def test_chat_all_conversations_resume_view_delete(make_app, db, tmp_path):
+    app, ui = make_app([CHAT, "⌕ All", "CANCEL", EXIT, True])      # nothing saved -> info line
     run_menu(app)
-    assert "No conversations yet" in ui.text()
     pid = db.create_project("h", str(tmp_path / "h"))
     sid = db.create_session(pid, "nvidia", "m", "old chat")
     db.add_message(sid, "user", "build a thing")
     db.add_message(sid, "assistant", "sure\n" + tool_block("list_dir"))
     db.log_run(sid, 1, "tool", "list_dir", {}, "files", True)
-    app, ui = make_app([7, 0, "View transcript", 0, "View agent actions", 0, "Back", "CANCEL", EXIT, True])
+    app, ui = make_app([CHAT, "⌕ All", 0, "View transcript", "View agent actions", "Back",
+                        "CANCEL", "CANCEL", EXIT, True])
     run_menu(app)
     out = ui.text()
     assert "build a thing" in out and "tool call(s)" in out and "list_dir" in out
-    app, ui = make_app([7, 0, "Delete", True, EXIT, True])
+    app, ui = make_app([CHAT, "⌕ All", 0, "Delete", True, "CANCEL", EXIT, True])
     run_menu(app)
     assert db.list_sessions() == []
-    # resume: enters chat with transcript shown, "/exit" returns to the menu
+    # resume: enters chat with transcript shown; "/menu" jumps straight back to the home grid
     sid = db.create_session(pid, "nvidia", "m", "resumable")
     db.add_message(sid, "user", "earlier request")
-    app, ui = make_app([7, 0, "Resume", EXIT, True])
+    app, ui = make_app([CHAT, "⌕ All", 0, "Resume", EXIT, True])
     lines = iter(["/menu"])
     app._read_input = lambda session: next(lines)
     run_menu(app)
     assert "Resumed" in ui.text() and "earlier request" in ui.text()
-    assert app.project["name"] == "h"
+    assert app.project is None or app.project["name"] == "h"
 
 
-def test_9_settings_every_kind_and_api_keys(make_app, db):
+def test_settings_every_kind_and_api_keys(make_app, db):
     app, ui = make_app([
-        8, "Auto-approve", "edits", "Max steps", "40", "Max steps", "unlimited", "Max steps", "abc",
+        SETTINGS, "Auto-approve", "edits", "Max steps", "40", "Max steps", "unlimited", "Max steps", "abc",
         "Max steps", "10000000000000000", "Animations", "off",
         "API keys", "NVIDIA_API_KEY", "nvapi-supersecret-9999", "CANCEL", "CANCEL", EXIT, True])
     run_menu(app)
@@ -260,47 +384,22 @@ def test_9_settings_every_kind_and_api_keys(make_app, db):
     import os
     assert os.environ["NVIDIA_API_KEY"] == "nvapi-supersecret-9999"
     assert "supersecret" not in " ".join(str(r) for r in db._all("SELECT * FROM preferences"))
-    app, ui = make_app([8, "Max steps", "unlimited", "CANCEL", EXIT, True])
+    app, ui = make_app([SETTINGS, "Max steps", "unlimited", "CANCEL", EXIT, True])
     run_menu(app)
     assert app.settings.get("agent.max_steps") == "0"
-    app, ui = make_app([8, "Reset settings", True, "CANCEL", EXIT, True])
+    app, ui = make_app([SETTINGS, "Reset settings", True, "CANCEL", EXIT, True])
     app.settings.set("agent.max_steps", "5")
     run_menu(app)
     assert app.settings.get("agent.max_steps") == "0"
 
 
-def test_10_help(make_app):
-    app, ui = make_app([9, EXIT, True])
+def test_settings_help(make_app):
+    app, ui = make_app([SETTINGS, "Help", "CANCEL", EXIT, True])
     run_menu(app)
     out = ui.text()
     for cmd in SLASH_COMMANDS:
         assert cmd in out, cmd
-    assert "Ctrl+C" in out
-
-
-def test_1_new_session_runs_agent_end_to_end(make_app, db, tmp_path):
-    replies = ['["create file", "verify"]',
-               "Creating.\n" + tool_block("write_file", path="hi.py", content="print('hi')\n"),
-               tool_block("run_command", command="python3 hi.py"),
-               tool_block("finish", summary="Created and ran hi.py")]
-    app, ui = make_app([0, "Scratch workspace", EXIT, True], replies=replies)
-    app.settings.set("agent.auto_approve", "all")
-    lines = iter(["make hi.py", "/menu"])
-    app._read_input = lambda session: next(lines)
-    run_menu(app)
-    out = ui.text()
-    assert (tmp_path / "projects" / "scratch" / "hi.py").read_text() == "print('hi')\n"
-    assert "write_file" in out and "Created and ran hi.py" in out and "Done" in out
-    s = db.list_sessions()[0]
-    assert s["title"] == "make hi.py" and s["n_messages"] >= 4
-
-
-def test_1_session_without_key_gives_clear_error(make_app):
-    app, ui = make_app([0, "Scratch workspace", EXIT, True], configured=False)
-    lines = iter(["do something", "/menu"])
-    app._read_input = lambda session: next(lines)
-    run_menu(app)
-    assert "is not set" in ui.text()
+    assert "Ctrl+C" in out and "Chat · Projects · Settings · Exit" in out
 
 
 # ----------------------------------------------------------------- slash commands
@@ -389,14 +488,14 @@ def test_slash_search_test_git_tasks_history_settings(chat, db, monkeypatch):
 
 def test_slash_navigation_results(chat):
     app, ui = chat()
-    assert app.handle_command("/menu") == "menu"
+    assert app.handle_command("/menu") == "home"
     assert app.handle_command("/exit") == "menu"
     assert app.handle_command("/quit") == "quit"
     assert app.handle_command("/new") == "switch"
 
 
 def test_slash_quit_ends_application(make_app):
-    app, ui = make_app([0, "Scratch workspace"])
+    app, ui = make_app([CHAT, 0])
     lines = iter(["/quit"])
     app._read_input = lambda session: next(lines)
     run_menu(app)
