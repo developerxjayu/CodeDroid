@@ -157,8 +157,8 @@ def test_project_menu_sessions_new_and_old(make_app, db, tmp_path):
     pid = db.create_project("proj", str(tmp_path / "proj"))
     old = db.create_session(pid, "nvidia", "m", "old work")
     db.add_message(old, "user", "earlier thing")
-    # Sessions (0) -> old session -> View transcript -> Back -> Back; then New session (0) -> chat -> /exit
-    app, ui = make_app([PROJECTS, "proj", 0, 1, "View transcript", "Back", 0, "CANCEL", "CANCEL", "CANCEL",
+    # Sessions (0) -> old session -> View transcript -> back -> back; then New session (0) -> chat -> /exit
+    app, ui = make_app([PROJECTS, "proj", 0, 1, "View transcript", "CANCEL", 0, "CANCEL", "CANCEL", "CANCEL",
                         EXIT, True])
     lines = iter(["/exit"])
     app._read_input = lambda session: next(lines)
@@ -313,17 +313,50 @@ def test_project_settings_every_option(make_app, db, tmp_path):
     # via the real navigation: Projects -> pm -> Settings (2)
     app, ui = make_app([PROJECTS, "pm", 2, "CANCEL", "CANCEL", "CANCEL", EXIT, True])
     run_menu(app)
-    app, ui = make_app([0, "CANCEL"])                                    # project-bound action w/o project
-    app.project_manager()
-    assert "Open a project first" in ui.text()
-    app, ui = make_app(["Project info", "All projects", "Plan & task", "Git status", "Run tests",
+    app, ui = make_app([])                                               # nothing to manage without a project
+    assert app.project_manager() is None
+    assert any("Open a project first" in msg for _, msg in ui._flash)
+    app, ui = make_app(["Project info", "Plan & task", "Git status", "Run tests",
                         "Rename", "pm-renamed", "CANCEL"])
     app.project = db.get_project("pm")
     app.project_manager()
     out = ui.text()
     assert "managed" in out and "Python (2)" in out
-    assert "Projects" in out and "No active session" in out and "TESTS PASSED" in out and "git_status" in out
+    assert "No active session" in out and "TESTS PASSED" in out and "git_status" in out
     assert app.project["name"] == "pm-renamed" and db.get_project("pm-renamed")
+
+
+def test_project_settings_has_no_back_row_and_no_project_switching(make_app, db, tmp_path):
+    root = tmp_path / "menu"
+    root.mkdir()
+    db.create_project("menu", str(root))
+    seen = {}
+    orig = ScriptedUI.select
+
+    def spy(self, title, options, *a, **k):
+        if title == "Manage the current project":
+            seen["labels"] = [o[0] for o in options]
+        return orig(self, title, options, *a, **k)
+    ScriptedUI.select = spy
+    try:
+        app, ui = make_app(["CANCEL"])
+        app.project = db.get_project("menu")
+        app.project_manager()
+    finally:
+        ScriptedUI.select = orig
+    labels = [l.lower() for l in seen["labels"]]
+    assert "back" not in labels                                         # the bottom Back button is the only one
+    assert not any("all projects" in l or "switch project" in l for l in labels)
+    assert labels[0] == "project info" and labels[-1] == "delete project files"
+
+
+def test_removing_a_project_from_its_settings_returns_to_the_project_list(make_app, db, tmp_path):
+    root = tmp_path / "bye"
+    root.mkdir()
+    db.create_project("bye", str(root))
+    app, ui = make_app(["Remove from list", True])                     # no further menu input is needed
+    app.project = db.get_project("bye")
+    assert app.project_manager() is None and app.project is None and db.get_project("bye") is None
 
 
 def test_project_settings_remove_and_delete_files(make_app, db, tmp_path):

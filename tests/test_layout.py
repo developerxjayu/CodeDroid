@@ -9,7 +9,7 @@ from rich.cells import cell_len
 from rich.console import Console
 
 from interface.theme import BANNER, BANNER_BIG, RICH_THEME, banner_art
-from interface.ui import UI, grid_lines, justify, list_lines, rich_text
+from interface.ui import UI, grid_lines, justify, menu_lines, rich_text, wrap_label
 from rich.text import Text
 
 
@@ -35,19 +35,46 @@ def test_grid_marks_only_the_active_cell_and_odd_counts_work():
 
 
 @pytest.mark.parametrize("w", [24, 45, 100])
-def test_list_box_rows_never_overflow_the_width(w):
-    labels = ["＋ New chat", "A very long conversation title that cannot possibly fit on a phone screen", "x"]
-    hints = ["", "12 msgs · 2026-12-11 11:00", "hint"]
-    for sel in (0, 1, 2):
-        lines = list_lines("Chats", labels, hints, None, sel, 0, 5, w, "↑/↓ move · Enter select")
-        assert widths(lines) == {w}
-    assert "▸" in rich_text(list_lines("T", labels, hints, None, 1, 0, 5, w)).plain
+@pytest.mark.parametrize("tall", [True, False])
+def test_button_grid_rows_never_overflow_the_width(w, tall):
+    labels = ["＋ New chat", "A very long conversation title that cannot possibly fit on a phone screen", "x", "y"]
+    hints = ["", "12 msgs · 2026-12-11 11:00", "hint", ""]
+    for sel in (0, 1, 3):
+        for buttons in (None, [("back", "← Back"), ("home", "⌂ Home")]):
+            lines = menu_lines("Chats", labels, hints, None, sel, w, tall=tall, footer="↑/↓ move", buttons=buttons)
+            assert widths(lines) == {w}
 
 
-def test_list_box_shows_more_markers_when_paged():
-    lines = list_lines("T", [str(i) for i in range(30)], [""] * 30, None, 15, 10, 5, 40)
+def test_button_grid_is_three_wide_with_no_numbers_and_marks_one_selection():
+    labels = [f"Item {i}" for i in range(7)]
+    lines = menu_lines("T", labels, [""] * 7, None, 4, 90)
     plain = rich_text(lines).plain
-    assert "↑ more" in plain and "↓ more" in plain
+    assert plain.splitlines()[0].count("┬") == 2                       # three columns
+    assert all(f"Item {i}" in plain for i in range(7))
+    assert "[1]" not in plain and "1 Item" not in plain                 # no numeric buttons
+    assert [i for segs in lines for k, _, i in segs if k == "a"] and \
+        {i for segs in lines for k, _, i in segs if k == "a"} == {4}
+
+
+def test_button_grid_shows_hints_under_the_label_and_wraps_long_labels():
+    plain = rich_text(menu_lines("T", ["Remove from list", "Go"], ["files stay on disk", ""], None, 0, 50)).plain
+    rows = plain.splitlines()
+    label_row = next(i for i, r in enumerate(rows) if "Remove from list" in r)
+    assert "files stay on disk" in rows[label_row + 1]
+    assert wrap_label("auto-approve this session", 14, 3) == ["auto-approve", "this session"]
+    assert wrap_label("one two three four five six", 9, 2)[-1].endswith("…")
+    assert wrap_label("supercalifragilistic", 8, 3) == ["supercal", "ifragili", "stic"]
+
+
+def test_button_grid_with_fewer_than_three_options_fills_the_width():
+    lines = menu_lines("Exit?", ["Yes", "No"], ["", ""], None, 1, 60, footer="move")
+    assert rich_text(lines).plain.splitlines()[0].count("┬") == 1 and widths(lines) == {60}
+
+
+def test_scrolled_grid_draws_only_the_requested_rows():
+    labels = [f"Item {i}" for i in range(12)]
+    plain = rich_text(menu_lines("T", labels, [""] * 12, None, 7, 90, rows=(1, 3))).plain
+    assert "Item 3" in plain and "Item 8" in plain and "Item 0" not in plain and "Item 9" not in plain
 
 
 def test_banner_picks_the_biggest_art_that_fits():
@@ -102,13 +129,27 @@ def test_grid_keyboard_navigation():
     assert run_keys("q", lambda: ui.grid_select("MENU", GRID, cancel_value=3)) == 3
 
 
-def test_list_select_keyboard_and_cancel():
+def test_button_menu_keyboard_navigation_and_cancel():
     ui = make_ui()
-    opts = [("＋ New chat", ""), ("one", "1 msg"), ("two", "2 msgs")]
-    assert run_keys("\r", lambda: ui.select("Chats", opts)) == 0
-    assert run_keys("\x1b[B\x1b[B\r", lambda: ui.select("Chats", opts)) == 2
-    assert run_keys("2", lambda: ui.select("Chats", opts)) == 1
-    assert run_keys("q", lambda: ui.select("Chats", opts, cancel_value=None)) is None
+    opts = [(f"item {i}", "") for i in range(8)]                        # 3 + 3 + 2 buttons
+    assert run_keys("\r", lambda: ui.select("Menu", opts)) == 0
+    assert run_keys("\x1b[C\r", lambda: ui.select("Menu", opts)) == 1       # right
+    assert run_keys("\x1b[B\r", lambda: ui.select("Menu", opts)) == 3       # down = next row
+    assert run_keys("\x1b[B\x1b[B\r", lambda: ui.select("Menu", opts)) == 6
+    assert run_keys("\x1b[B\x1b[B\x1b[B\r", lambda: ui.select("Menu", opts)) == 0   # wraps to the top
+    assert run_keys("\x1b[A\r", lambda: ui.select("Menu", opts)) == 6       # up from the top wraps down
+    assert run_keys("\x1b[D\r", lambda: ui.select("Menu", opts)) == 7       # left wraps
+    assert run_keys("\x1b[F\r", lambda: ui.select("Menu", opts)) == 7       # End
+    assert run_keys("2\r", lambda: ui.select("Menu", opts)) == 0             # number keys are not shortcuts
+    assert run_keys("q", lambda: ui.select("Menu", opts, cancel_value=None)) is None
+
+
+def test_long_menus_scroll_to_keep_the_selection_visible():
+    ui = make_ui()
+    ui.console = Console(file=io.StringIO(), width=80, height=18, theme=RICH_THEME)
+    opts = [(f"item {i}", "") for i in range(60)]
+    assert run_keys("\x1b[B" * 12 + "\r", lambda: ui.select("Menu", opts)) == 36
+    assert run_keys("\x1b[F\r", lambda: ui.select("Menu", opts)) == 59
 
 
 # ----------------------------------------------------------------- touch: Back / Home / Cancel buttons
@@ -128,18 +169,19 @@ def row_of(lines, key):
     raise AssertionError(key)
 
 
-def test_list_box_has_a_touch_button_row_of_exact_width():
-    lines = list_lines("T", ["a", "b"], ["", ""], None, 0, 0, 5, 40, buttons=[("back", "← Back"), ("home", "⌂ Home")])
+def test_button_grid_has_a_touch_button_row_of_exact_width():
+    lines = menu_lines("T", ["a", "b"], ["", ""], None, 0, 40, buttons=[("back", "← Back"), ("home", "⌂ Home")])
     assert widths(lines) == {40}
     plain = rich_text(lines).plain
     assert "← Back" in plain and "⌂ Home" in plain and "┬" in plain and plain.rstrip().endswith("┘")
+    assert plain.count("← Back") == 1                                   # one Back button, not two
 
 
 def test_back_button_tap_returns_cancel_value_and_home_raises():
     ui = make_ui()
     opts = [("one", ""), ("two", "")]
     ui.mouse, ui.can_home = True, True
-    lines = list_lines("T", ["one", "two"], ["", ""], None, 0, 0, 3, ui.width,
+    lines = menu_lines("T", ["one", "two"], ["", ""], None, 0, ui.width,
                        buttons=[("back", "← Back"), ("home", "⌂ Home")])
     y, x = row_of(lines, "back")
     assert run_keys(click(x + 2, y), lambda: ui.select("T", opts, cancel_value="CANCELLED")) == "CANCELLED"
@@ -164,10 +206,11 @@ def test_no_home_button_outside_sections_and_none_when_touch_is_off():
     assert "Back" not in seen["text"]
 
 
-def test_left_arrow_and_backspace_also_go_back():
+def test_backspace_and_esc_go_back_but_arrows_move_between_buttons():
     ui = make_ui()
-    assert run_keys("\x1b[D", lambda: ui.select("T", ["a", "b"], cancel_value=None)) is None
     assert run_keys("\x7f", lambda: ui.select("T", ["a", "b"], cancel_value=None)) is None
+    assert run_keys("\x1b", lambda: ui.select("T", ["a", "b"], cancel_value=None)) is None
+    assert run_keys("\x1b[C\r", lambda: ui.select("T", ["a", "b"], cancel_value=None)) == 1
 
 
 def test_tapping_a_grid_cell_selects_it():

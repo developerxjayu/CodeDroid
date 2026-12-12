@@ -30,9 +30,9 @@ from .theme import (ACTIVE_BG, BLUE, CYAN, DIM, EDGE, GREEN, GREY, MAGENTA, PT_S
 Option = str | tuple  # label or (label, hint)
 MAX_WIDTH = 140
 RICH_STYLE = {"b": EDGE, "c": WHITE, "a": f"bold #000000 on {ACTIVE_BG}", "t": f"bold {WHITE}", "h": DIM,
-              "o": WHITE, "n": GREY}
+              "d": DIM, "e": f"#3a3a3a on {ACTIVE_BG}"}
 PT_KIND = {"b": "class:edge", "c": "class:cell", "a": "class:cell.active", "t": "class:title", "h": "class:hint",
-           "o": "class:option", "n": "class:num", "s": "class:selected"}
+           "d": "class:cell.hint", "e": "class:cell.active.hint"}
 
 
 class GoHome(BaseException):
@@ -97,64 +97,152 @@ def grid_lines(labels: list[str], width: int, active: int | None, cols: int = 2,
     return lines
 
 
-def list_lines(title: str, labels: list[str], hints: list[str], icons: list[str] | None, sel: int | None,
-               start: int, page: int, width: int, footer: str = "", numbers: bool = True,
-               buttons: list[tuple[str, str]] | None = None) -> list[list[tuple]]:
-    """A bordered list box. kinds: 'b' border, 's' selected row, 'o' option, 'n' number, 'h' hint."""
+DIALOG_FOOTER = "←/→ move · Enter select · Esc cancel"
+MENU_COLS = 3          # square-button menus are always three buttons wide (fewer when there are fewer options)
+
+
+def wrap_label(text: str, width: int, max_lines: int = 3) -> list[str]:
+    """Word-wrap `text` into at most `max_lines` lines of `width` cells; a cut ends with an ellipsis."""
+    width = max(width, 2)
+    lines: list[str] = []
+    cur = ""
+    for word in text.split():
+        while cell_len(word) > width:                    # one word wider than the button: break it up
+            if cur:
+                lines.append(cur)
+                cur = ""
+            head = set_cell_size(word, width).rstrip() or word[0]
+            lines.append(head)
+            word = word[len(head):]
+        if not word:
+            continue
+        trial = f"{cur} {word}" if cur else word
+        if cell_len(trial) <= width:
+            cur = trial
+        else:
+            lines.append(cur)
+            cur = word
+    if cur:
+        lines.append(cur)
+    if not lines:
+        return [""]
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        last = lines[-1]
+        if cell_len(last) >= width:
+            last = set_cell_size(last, width - 1).rstrip()
+        lines[-1] = last + "…"
+    return lines
+
+
+def _separators(widths: list[int]) -> list[int]:
+    """x positions (inside the outer border) of the vertical dividers between cells of these widths."""
+    out, x = [], 0
+    for w in widths[:-1]:
+        x += w
+        out.append(x)
+        x += 1
+    return out
+
+
+def _join_rule(inner: int, up: list[int], down: list[int]) -> str:
+    """A horizontal rule where dividers end (┴) from above and/or start (┬) below."""
+    chars = ["─"] * inner
+    for p in up:
+        chars[p] = "┴"
+    for p in down:
+        chars[p] = "┬" if chars[p] == "─" else "┼"
+    return "├" + "".join(chars) + "┤"
+
+
+def _top_rule(widths: list[int], title: str) -> str:
+    inner = sum(widths) + len(widths) - 1
+    chars = ["─"] * inner
+    for p in _separators(widths):
+        chars[p] = "┬"
+    head = f"─ {title} " if title else ""
+    if cell_len(head) > inner:
+        head = set_cell_size(head, inner - 2).rstrip() + "… "
+    return "┌" + head + "".join(chars[cell_len(head):]) + "┐"
+
+
+def menu_layout(labels: list[str], hints: list[str], icons: list[str] | None, width: int, cols: int,
+                tall: bool) -> tuple[list[list[tuple[str, bool]]], list[int], list[int]]:
+    """Contents (wrapped label lines, then hint lines), column widths and row heights of the button grid."""
     n = len(labels)
+    inner = width - (cols + 1)
+    base, extra = divmod(inner, cols)
+    widths = [base + (1 if i < extra else 0) for i in range(cols)]
+    content = []
+    for i in range(n):
+        room = widths[i % cols] - 2
+        icon = icons[i] if icons and i < len(icons) and icons[i] else ""
+        rows = [(t, False) for t in wrap_label(f"{icon} {labels[i]}" if icon else labels[i], room, 3)]
+        if hints[i]:
+            rows += [(t, True) for t in wrap_label(hints[i], room, 2)]
+        content.append(rows)
+    pad_top = 1 if tall else 0
+    heights = []
+    for r in range(-(-n // cols)):
+        tallest = max(len(c) for c in content[r * cols:(r + 1) * cols])
+        heights.append(max(pad_top + tallest, 3 if tall else 1))
+    return content, widths, heights
+
+
+def menu_lines(title: str, labels: list[str], hints: list[str], icons: list[str] | None, sel: int | None,
+               width: int, cols: int = MENU_COLS, tall: bool = True, rows: tuple[int, int] | None = None,
+               footer: str = "", buttons: list[tuple[str, str]] | None = None) -> list[list[tuple]]:
+    """A bordered grid of square buttons: label centred, hint underneath, the selected one inverted.
+
+    Each line is a list of (kind, text, cell_index) segments. kinds: 'b' border, 'c' button, 'a' selected
+    button, 'd' hint, 'e' hint of the selected button, 'h' footer text. `rows=(first, stop)` draws only
+    that slice of the button rows. `buttons` adds the touch row ([← Back | ⌂ Home]) under the grid.
+    """
+    cols = max(1, min(cols, len(labels)))
+    n = len(labels)
+    content, widths, heights = menu_layout(labels, hints, icons, width, cols, tall)
+    first, stop = rows if rows else (0, len(heights))
+    pad_top = 1 if tall else 0
     inner = width - 2
-
-    def border(left: str, right: str, ttl: str = "") -> list:
-        if ttl:
-            t = f"─ {ttl} "
-            body = fit(t, inner) if cell_len(t) >= inner else t + "─" * (inner - cell_len(t))
-        else:
-            body = "─" * inner
-        return [("b", left + body + right, None)]
-
-    def text_row(text: str, kind: str = "h") -> list:
-        return [("b", "│", None), (kind, fit(" " + text, inner), None), ("b", "│", None)]
-
-    lines = [border("┌", "┐", title)]
-    if start > 0:
-        lines.append(text_row("↑ more"))
-    for k in range(start, min(start + page, n)):
-        on = k == sel
-        icon = f"{icons[k]} " if icons and k < len(icons) and icons[k] else ""
-        num = (f"{k + 1:>2} " if numbers and n <= 99 else "")
-        left = f" {'▸' if on else ' '} {num}{icon}{labels[k]}"
-        hint = hints[k]
-        right = f"{hint} " if hint else ""
-        if right and inner - cell_len(left) - cell_len(right) < 2:
-            keep = inner - cell_len(left) - 3
-            right = (set_cell_size(hint, keep).rstrip() + " ") if keep >= 4 else ""
-        if cell_len(left) > inner - 1:
-            left = set_cell_size(left, inner - 1)
-        gap = max(inner - cell_len(left) - cell_len(right), 0)
-        if on:
-            segs = [("b", "│", None), ("s", fit(left + " " * gap + right, inner), k), ("b", "│", None)]
-        else:
-            segs = [("b", "│", None), ("o", fit(left + " " * gap, inner - cell_len(right)), k),
-                    ("h", right, k), ("b", "│", None)]
-        lines.append(segs)
-    if start + page < n:
-        lines.append(text_row("↓ more"))
-    if buttons:                                         # touch row: [← Back | ⌂ Home]
+    lines: list[list[tuple]] = [[("b", _top_rule(widths, title), None)]]
+    for r in range(first, stop):
+        for h in range(heights[r]):
+            segs: list = [("b", "│", None)]
+            for c, w in enumerate(widths):
+                i = r * cols + c
+                if i < n:
+                    on = i == sel
+                    k = h - pad_top
+                    if 0 <= k < len(content[i]):
+                        text, is_hint = content[i][k]
+                        kind = ("e" if on else "d") if is_hint else ("a" if on else "c")
+                    else:
+                        text, kind = "", ("a" if on else "c")
+                    segs.append((kind, fit(text, w, "center"), i))
+                else:
+                    segs.append(("c", " " * w, None))
+                segs.append(("b", "│", None))
+            lines.append(segs)
+        if r < stop - 1:
+            lines.append([("b", "├" + "┼".join("─" * w for w in widths) + "┤", None)])
+    ups = _separators(widths)
+    if buttons:                                          # touch row: [← Back | ⌂ Home]
         nb = len(buttons)
         base, extra = divmod(inner - (nb - 1), nb)
-        widths = [base + (1 if i < extra else 0) for i in range(nb)]
-        lines.append([("b", "├" + "┬".join("─" * w for w in widths) + "┤", None)])
+        bw = [base + (1 if i < extra else 0) for i in range(nb)]
+        lines.append([("b", _join_rule(inner, ups, _separators(bw)), None)])
         row: list = [("b", "│", None)]
-        for i, ((key, label), w) in enumerate(zip(buttons, widths)):
+        for (key, label), w in zip(buttons, bw):
             row.append(("c", fit(label, w, "center"), key))
             row.append(("b", "│", None))
         lines.append(row)
+        lines.append([("b", "└" + "┴".join("─" * w for w in bw) + "┘", None)])
+    elif footer:
+        lines.append([("b", _join_rule(inner, ups, []), None)])
+        lines.append([("b", "│", None), ("h", fit(" " + footer, inner), None), ("b", "│", None)])
+        lines.append([("b", "└" + "─" * inner + "┘", None)])
+    else:
         lines.append([("b", "└" + "┴".join("─" * w for w in widths) + "┘", None)])
-        return lines
-    if footer:
-        lines.append(border("├", "┤"))
-        lines.append(text_row(footer))
-    lines.append(border("└", "┘"))
     return lines
 
 
@@ -371,7 +459,8 @@ class UI:
             except KeyboardInterrupt:
                 return False
             return default if not raw else raw in ("y", "yes")
-        idx = self.select(question, ["Yes", "No"], default=0 if default else 1, cancel_value=None, nav=False)
+        idx = self.select(question, ["Yes", "No"], default=0 if default else 1, cancel_value=None, nav=False,
+                          footer=DIALOG_FOOTER)
         return idx == 0
 
     @staticmethod
@@ -381,12 +470,12 @@ class UI:
         return labels, hints
 
     def select(self, title: str, options: list[Option], default: int = 0, cancel_value=None,
-               footer: str = "↑/↓ move · Enter select · ←/Esc back",
+               footer: str = "↑/↓/←/→ move · Enter select · Esc back",
                accent: str = WHITE, icons: list[str] | None = None,
                back: str | None = "← Back", nav: bool = True):
-        """Boxed list menu. Returns the selected index, or cancel_value on Esc/q/←/Back button.
+        """Menu of square buttons, three to a row. Returns the chosen index, or cancel_value on Esc/q/Back.
 
-        With touch on, a button row under the list offers `back` (returns cancel_value) and, inside a
+        With touch on, a button row under the grid offers `back` (returns cancel_value) and, inside a
         section, "⌂ Home" (raises GoHome). Pass nav=False for yes/no style dialogs.
         """
         labels, hints = self._split(options)
@@ -531,43 +620,80 @@ class UI:
         from prompt_toolkit.styles import Style
 
         n = len(labels)
-        state = {"i": min(max(default, 0), n - 1)}
+        cols = min(MENU_COLS, n)
+        state = {"i": min(max(default, 0), n - 1), "r0": 0, "page": 1}
         width = self.width
-        rows = self.console.size.height
         buttons = []
         if nav and self.mouse:
             if back:
                 buttons.append(("back", back))
             if self.can_home:
                 buttons.append(("home", "⌂ Home"))
-        page = max(3, min(n, rows - self.used_rows - (10 if buttons else 8), 18))
+        avail = max(4, self.console.size.height - self.used_rows - 7)    # lines left for button rows
+        # Tall, touch-friendly buttons when there is room for a few rows of them, compact ones otherwise.
+        tall = True
+        _, _, heights = menu_layout(labels, hints, icons, width, cols, True)
+        if (avail + 1) // 4 < min(len(heights), 3):
+            tall = False
+            _, _, heights = menu_layout(labels, hints, icons, width, cols, False)
+        nrows = len(heights)
         style = dict(PT_STYLE)
         if accent and accent != WHITE:                            # approval dialogs tint the selection
-            style.update({"selected": f"bold #000000 bg:{accent}", "edge": accent})
+            style.update({"cell.active": f"bold #000000 bg:{accent}", "cell.active.hint": f"#2a2a2a bg:{accent}",
+                          "edge": accent})
         app_ref: dict = {}
 
-        def start_for(i):
-            return max(0, min(i - page // 2, n - page))
+        def window_end(r0):
+            used, r = 0, r0
+            while r < nrows:
+                need = heights[r] + (1 if r > r0 else 0)
+                if r > r0 and used + need > avail:
+                    break
+                used += need
+                r += 1
+            return r
 
         def handler_for(idx):
             def handler(ev):
                 if ev.event_type == MouseEventType.MOUSE_UP:
-                    app_ref["app"].exit(result=idx)           # int = row, "back" / "home" = buttons
+                    app_ref["app"].exit(result=idx)           # int = button, "back" / "home" = touch row
                     return None
                 if isinstance(idx, str):
                     return NotImplemented
                 if ev.event_type == MouseEventType.SCROLL_UP:
-                    state["i"] = max(0, state["i"] - 1)
+                    vmove(-1)
                     return None
                 if ev.event_type == MouseEventType.SCROLL_DOWN:
-                    state["i"] = min(n - 1, state["i"] + 1)
+                    vmove(1)
                     return None
                 return NotImplemented
             return handler
 
+        def vmove(step):
+            i = state["i"]
+            j = i + step * cols
+            if 0 <= j < n:
+                state["i"] = j
+            elif step > 0:                                        # off the bottom: wrap to the top, same column
+                state["i"] = i % cols
+            else:                                                 # off the top: wrap to the bottom, same column
+                last = ((n - 1) // cols) * cols + i % cols
+                state["i"] = last if last < n else last - cols
+
         def render():
-            lines = list_lines(title, labels, hints, icons, state["i"], start_for(state["i"]), page, width,
-                               "" if buttons else footer, buttons=buttons)
+            sel_row = state["i"] // cols
+            if sel_row < state["r0"]:
+                state["r0"] = sel_row
+            while sel_row >= window_end(state["r0"]):
+                state["r0"] += 1
+            r0 = state["r0"]
+            r1 = window_end(r0)
+            state["page"] = max(1, r1 - r0)
+            head = title
+            if r1 - r0 < nrows:                                   # scrolled: show where we are
+                head = f"{title} · {r0 * cols + 1}–{min(r1 * cols, n)} of {n}"
+            lines = menu_lines(head, labels, hints, icons, state["i"], width, cols, tall, (r0, r1),
+                               "" if buttons else footer, buttons)
             frags = []
             for st, text, idx in self._pt_fragments(lines):
                 frags.append((st, text, handler_for(idx)) if idx is not None else (st, text))
@@ -577,23 +703,35 @@ class UI:
 
         kb = KeyBindings()
 
+        @kb.add("left")
+        @kb.add("h")
+        @kb.add("s-tab")
+        def _(e):
+            state["i"] = (state["i"] - 1) % n
+
+        @kb.add("right")
+        @kb.add("l")
+        @kb.add("tab")
+        def _(e):
+            state["i"] = (state["i"] + 1) % n
+
         @kb.add("up")
         @kb.add("k")
         def _(e):
-            state["i"] = (state["i"] - 1) % n
+            vmove(-1)
 
         @kb.add("down")
         @kb.add("j")
         def _(e):
-            state["i"] = (state["i"] + 1) % n
+            vmove(1)
 
         @kb.add("pageup")
         def _(e):
-            state["i"] = max(0, state["i"] - page)
+            state["i"] = max(0, state["i"] - state["page"] * cols)
 
         @kb.add("pagedown")
         def _(e):
-            state["i"] = min(n - 1, state["i"] + page)
+            state["i"] = min(n - 1, state["i"] + state["page"] * cols)
 
         @kb.add("home")
         def _(e):
@@ -603,35 +741,21 @@ class UI:
         def _(e):
             state["i"] = n - 1
 
-        for d in "123456789":
-            @kb.add(d)
-            def _(e, d=d):
-                if int(d) <= n:
-                    state["i"] = int(d) - 1
-                    e.app.exit(result=state["i"])
-
-        @kb.add("0")
-        def _(e):
-            if n >= 10:
-                state["i"] = 9
-                e.app.exit(result=9)
-
         @kb.add("enter")
         def _(e):
             e.app.exit(result=state["i"])
 
         @kb.add("escape", eager=True)
         @kb.add("q")
-        @kb.add("left")
         @kb.add("backspace")
         @kb.add("c-c")
         @kb.add("c-d")
         def _(e):
             e.app.exit(result="back")
 
-        base = len(list_lines(title, labels, hints, icons, 0, 0, min(page, n), width, "" if buttons else footer,
-                              buttons=buttons))
-        height = base + (1 if buttons else 0) + (1 if n > page else 0)
+        height = max(len(menu_lines(title, labels, hints, icons, 0, width, cols, tall, (r0, window_end(r0)),
+                                    "" if buttons else footer, buttons)) for r0 in range(nrows)) \
+            + (1 if buttons else 0) + 1
         app = Application(layout=Layout(Window(FormattedTextControl(render), always_hide_cursor=True, height=height)),
                           key_bindings=kb, style=Style.from_dict(style), full_screen=False,
                           erase_when_done=True, mouse_support=self.mouse)
@@ -794,8 +918,8 @@ class UI:
                          if detail.lstrip().startswith(("---", "@@")) else Text(detail, style=GREY))
         self.console.print(Panel(Group(*parts), title=Text(f" {title} ", style=f"bold {color}"),
                                  title_align="left", border_style=color, padding=(0, 1)))
-        opts = ["Yes, do it", "No, skip"]
+        opts: list = ["Yes, do it", "No, skip"]
         if allow_session and kind == "edit":
-            opts.append("Yes, and auto-approve file edits this session")
-        idx = self.select("Approve?", opts, default=1, cancel_value=1, accent=color, nav=False)
+            opts.append(("Yes, all edits", "this session"))
+        idx = self.select("Approve?", opts, default=1, cancel_value=1, accent=color, nav=False, footer=DIALOG_FOOTER)
         return {0: "yes", 1: "no", 2: "session"}.get(idx, "no")

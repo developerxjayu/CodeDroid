@@ -29,8 +29,8 @@ Keys are never hardcoded, never stored in the database, never printed, and are r
 commands the agent runs. Optional `NVIDIA_BASE_URL` / `GEMINI_BASE_URL` point to a self-hosted NIM or proxy.
 
 ## Using it
-The home screen is a black-and-white banner with a 2x2 menu under it (arrow keys / `h j k l`, Enter, number keys,
-or tap a cell; Esc = back):
+The home screen is a black-and-white banner with a 2x2 menu under it (arrow keys / `h j k l`, Enter,
+or tap a button; Esc = back). Every other menu is a grid of square buttons, three to a row:
 
 ```
 ┌─ MENU ─────────────┬────────────────────┐

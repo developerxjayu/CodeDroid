@@ -52,15 +52,15 @@ SLASH_COMMANDS = {
 HELP_MD = """\
 ## Moving around
 The home screen is a 2x2 menu: **Chat · Projects · Settings · Exit**. Use the arrow keys (or `h j k l`), **Enter**,
-the number keys, or just tap a cell. **Esc / q** goes back one level.
+or just tap a button. **Esc / q** goes back one level.
 - **Chat** — old chats and a *New chat* button (a scratch workspace).
-- **Projects** — old projects and *New project*. Open one for **Sessions · Files · Settings · Back**.
+- **Projects** — old projects and *New project*. Open one for **Sessions · Files · Settings**.
 - **Settings** — global: provider, model, API keys, web search, agent options, reset, help.
 
 ## Touch & back navigation
 Every menu has a button row under it: **← Back** (one level up) and, inside a section, **⌂ Home** (straight to the
 home menu). Text prompts have **✗ Cancel**. In a chat the toolbar has **← Back · ⌂ Home · ? Help**.
-Keyboard: **Esc**, **←** or **Backspace** go back. Turn the buttons off in *Settings → Touch buttons*.
+Keyboard: **Esc**, **q** or **Backspace** go back. Turn the buttons off in *Settings → Touch buttons*.
 
 ## Details blocks
 Thinking, the plan and command output sit in collapsible blocks above the prompt: **▶ closed, ▼ open**.
@@ -162,7 +162,7 @@ class CodeDroidApp:
         room = max(width - 40, 12)
         model = model if len(model) <= room else "…" + model[-(room - 1):]
         l1 = Text.assemble(("[◉] ", GREY), (prov.label, f"bold {WHITE}"), ("  ·  ", DIM), (model, GREY))
-        clock = Text(time.strftime("%I:%M %p · %Y-%b-%a"), style=DIM)
+        clock = Text(time.strftime("%a %d %b %Y · %I:%M %p"), style=DIM)
         if self.project and self.project["name"] != SCRATCH:
             where = short_path(self.project["path"], max(width - len(self.project["name"]) - 44, 8))
             l2 = Text.assemble(("[▤] ", GREY), (self.project["name"], f"bold {WHITE}"), ("  " + where, DIM))
@@ -234,7 +234,7 @@ class CodeDroidApp:
     def _goodbye(self):
         n = running_count(self.db)
         if n:
-            self.ui.print(Text(f"{n} background process(es) keep running. Manage them in Project Manager → Processes.",
+            self.ui.print(Text(f"{n} background process(es) keep running. Manage them in Projects → Settings → Background processes.",
                                style=DIM))
         self.ui.print(Text("Goodbye. Build. Execute. Evolve.", style=f"bold {WHITE}"))
 
@@ -254,7 +254,7 @@ class CodeDroidApp:
             self.ui.error("Project name must contain letters or digits.")
             return None
         if self.db.get_project(slug):
-            self.ui.error(f"A project named '{slug}' already exists. Use Open Project.")
+            self.ui.error(f"A project named '{slug}' already exists. Open it from Projects instead.")
             return None
         if description is None:
             description = self.ui.ask("Short description (optional)", default="") or ""
@@ -430,7 +430,7 @@ class CodeDroidApp:
     def _project_screen(self, active: int, crumb: str):
         """Banner + the project menu grid with `active` inverted, for the panels inside a project."""
         self.ui.begin_screen("project", ["Projects", self.project["name"], crumb], self._status_lines(), banner=True,
-                             menu=(f"PROJECT · {self.project['name']}", PROJECT_LABELS, active))
+                             menu=(f"PROJECT · {self.project['name']}", PROJECT_LABELS[:-1], active))
 
     def sessions_panel(self):
         """Project → Sessions: [+ New session] and the old sessions of this project."""
@@ -467,8 +467,6 @@ class CodeDroidApp:
             rel = "/" if cur == root else "/" + str(cur.relative_to(root)) + "/"
             self._project_screen(1, "Files")
             opts = [("＋ New file", "create and edit")]
-            if cur != root:
-                opts.append(("↰ ..", "up one folder"))
             for e in entries:
                 if e.is_dir():
                     opts.append((e.name + "/", "folder"))
@@ -495,10 +493,7 @@ class CodeDroidApp:
                     target.touch(exist_ok=True)
                     self._edit_file(target)
                 continue
-            if cur != root and idx == 1:
-                cur = cur.parent
-                continue
-            entry = entries[idx - (2 if cur != root else 1)]
+            entry = entries[idx - 1]
             if entry.is_dir():
                 cur = entry.resolve()
             else:
@@ -514,7 +509,7 @@ class CodeDroidApp:
         return target
 
     def _file_actions(self, path: Path):
-        idx = self.ui.select(path.name, ["View", "Edit", "Back"], cancel_value=2)
+        idx = self.ui.select(path.name, ["View", "Edit"], cancel_value=None)
         if idx == 0:
             self._view_file(path)
         elif idx == 1:
@@ -963,10 +958,10 @@ class CodeDroidApp:
             lines = self._project_card()
             accent = self.ui.begin_screen("process", [self.project["name"] if self.project else "Project", "Settings", "Processes"], lines)
             opts = [("List", "what is running"), ("Start", "new or saved command"), ("Stop", ""),
-                    ("Restart", ""), ("View logs", "latest output"), ("Back", "")]
+                    ("Restart", ""), ("View logs", "latest output")]
             idx = self.ui.select("Servers, bots and other long-running programs", opts, accent=accent,
-                                 cancel_value=len(opts) - 1, icons=["☰", "▶", "■", "↻", "≣", "←"])
-            if idx is None or idx == len(opts) - 1:
+                                 cancel_value=None, icons=["☰", "▶", "■", "↻", "≣"])
+            if idx is None:
                 return
             if idx == 0:
                 self.cmd_ps()
@@ -1072,7 +1067,7 @@ class CodeDroidApp:
                 continue
             results, ctx = out
             while True:
-                idx = self.ui.select("Next", ["Summarise with AI", "Read a result", "New search", "Back"], cancel_value=3)
+                idx = self.ui.select("Next", ["Summarise with AI", "Read a result", "New search"], cancel_value=None)
                 if idx == 0:
                     self._summarise(q, results)
                 elif idx == 1:
@@ -1139,40 +1134,33 @@ class CodeDroidApp:
             self.ui.panel(Text("\n".join(info["tree"][:40])), "Structure")
 
     def project_manager(self):
-        opts = [("Project info", "languages · files · structure"), ("All projects", "list everything"),
-                ("Switch project", ""), ("Plan & task progress", ""), ("Git status", ""), ("Run tests", ""),
-                ("Background processes", "servers · bots · logs"), ("Rename project", ""),
-                ("Remove from list", "files stay on disk"), ("Delete project files", "permanent"), ("Back", "")]
-        icons = ["ⓘ", "☰", "⇄", "✓", "⎇", "▶", "⚙", "✎", "−", "✖", "←"]
-        needs_project = {0, 3, 4, 5, 6, 7, 8, 9}
+        opts = [("Project info", "languages · files · structure"), ("Plan & task progress", ""),
+                ("Git status", ""), ("Run tests", ""), ("Background processes", "servers · bots · logs"),
+                ("Rename project", ""), ("Remove from list", "files stay on disk"),
+                ("Delete project files", "permanent")]
+        icons = ["ⓘ", "✓", "⎇", "▶", "⚙", "✎", "−", "✖"]
         while True:
-            accent = self.ui.begin_screen("project", [self.project["name"] if self.project else "Project", "Settings"], self._project_card())
-            idx = self.ui.select("Manage the current project", opts, accent=accent, cancel_value=len(opts) - 1,
-                                 icons=icons)
-            if idx is None or idx == len(opts) - 1:
-                return None
-            if idx in needs_project and not self.project:
+            if not self.project:
                 self.ui.flash("Open a project first.", "warn")
-                continue
+                return None
+            accent = self.ui.begin_screen("project", [self.project["name"], "Settings"], self._project_card())
+            idx = self.ui.select("Manage the current project", opts, accent=accent, cancel_value=None, icons=icons)
+            if idx is None:
+                return None
             if idx == 0:
                 self.project_info()
             elif idx == 1:
-                self._list_projects()
-            elif idx == 2:
-                if self.open_project(offer_chat=False) and self._in_chat():
-                    return "switch"
-            elif idx == 3:
                 if not self.session_id:
                     latest = self.db.latest_session(self.project["id"])
                     self.session_id = latest["id"] if latest else None
                 self.show_tasks()
-            elif idx == 4:
+            elif idx == 2:
                 self.cmd_git()
-            elif idx == 5:
+            elif idx == 3:
                 self.cmd_test()
-            elif idx == 6:
+            elif idx == 4:
                 self.processes_menu()
-            elif idx == 7:
+            elif idx == 5:
                 new = slugify(self.ui.ask("New name") or "")
                 if new and not self.db.get_project(new):
                     self.db.rename_project(self.project["id"], new)
@@ -1180,14 +1168,17 @@ class CodeDroidApp:
                     self.ui.flash(f"Renamed to {new} (folder unchanged).")
                 elif new:
                     self.ui.error("That name is taken.")
-            elif idx == 8:
+            elif idx == 6:
                 if self.ui.confirm(f"Remove '{self.project['name']}' from CodeDroid? Files stay on disk.", False):
                     self.db.delete_project(self.project["id"])
                     self.project = None
                     self.session_id = None
                     self.ui.flash("Removed from the list.")
-            elif idx == 9:
+                    return None                                  # nothing left to manage: back to the project list
+            elif idx == 7:
                 self._delete_project_files()
+                if not self.project:
+                    return None
 
     def _delete_project_files(self):
         p = self.project
@@ -1236,8 +1227,8 @@ class CodeDroidApp:
         """Resume / view / delete one saved session. Returns (resumed, result of the chat)."""
         while True:
             act = self.ui.select(f"#{s['id']} {s['title'] or 'untitled'}",
-                                 ["Resume", "View transcript", "View agent actions", "Delete", "Back"],
-                                 cancel_value=4)
+                                 ["Resume", "View transcript", "View agent actions", "Delete"],
+                                 cancel_value=None)
             if act == 0:
                 return True, self._resume_session(s)
             if act == 1:
@@ -1403,11 +1394,11 @@ class CodeDroidApp:
 
     def _api_keys_menu(self):
         while True:
-            opts = [(k, mask(get_key(k))) for k in KEY_NAMES] + [("Back", "")]
+            opts = [(k, mask(get_key(k))) for k in KEY_NAMES]
             accent = self.ui.begin_screen("settings", ["Settings", "API keys"],
                                           [Text(f"Saved to {short_path(str(DATA_DIR / '.env'))} and kept across restarts.", style=DIM)])
-            idx = self.ui.select("Choose a key to set or replace", opts, accent=accent, cancel_value=len(opts) - 1)
-            if idx is None or idx == len(opts) - 1:
+            idx = self.ui.select("Choose a key to set or replace", opts, accent=accent, cancel_value=None)
+            if idx is None:
                 return
             self._set_key(KEY_NAMES[idx])
 
