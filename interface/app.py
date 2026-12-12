@@ -25,7 +25,8 @@ from tools.project import inspect_project
 from .animations import boot_sequence, thinking
 from .runner import AgentRunner
 from .theme import DIM, EDGE, GREEN, GREY, PT_STYLE, RED, WHITE, YELLOW
-from .ui import UI, justify
+from .blocks import Block, block_lines, blocks_pt, toggle_all
+from .ui import GoHome, UI, justify
 
 HOME_MENU = [("Chat", "quick conversations"), ("Projects", "workspaces, sessions, files"),
              ("Settings", "provider, model, keys, search"), ("Exit", "")]
@@ -44,7 +45,7 @@ SLASH_COMMANDS = {
     "/ps": "list background processes", "/start": "start a background process  (/start <name> [command])",
     "/stop": "stop a background process  (/stop <name>|all)", "/logs": "show process output  (/logs <name>)",
     "/tasks": "show plan & progress", "/status": "show provider/model/project", "/git": "git status",
-    "/new": "start a fresh session", "/clear": "clear the screen", "/menu": "back to the home menu", "/exit": "leave this chat",
+    "/new": "start a fresh session", "/clear": "clear the screen", "/expand": "print the last run's details (thinking, command output) in full", "/menu": "back to the home menu", "/exit": "leave this chat",
     "/quit": "exit CodeDroid",
 }
 
@@ -55,6 +56,16 @@ the number keys, or just tap a cell. **Esc / q** goes back one level.
 - **Chat** — old chats and a *New chat* button (a scratch workspace).
 - **Projects** — old projects and *New project*. Open one for **Sessions · Files · Settings · Back**.
 - **Settings** — global: provider, model, API keys, web search, agent options, reset, help.
+
+## Touch & back navigation
+Every menu has a button row under it: **← Back** (one level up) and, inside a section, **⌂ Home** (straight to the
+home menu). Text prompts have **✗ Cancel**. In a chat the toolbar has **← Back · ⌂ Home · ? Help**.
+Keyboard: **Esc**, **←** or **Backspace** go back. Turn the buttons off in *Settings → Touch buttons*.
+
+## Details blocks
+Thinking, the plan and command output sit in collapsible blocks above the prompt: **▶ closed, ▼ open**.
+Tap a header (or press **F6** for all) to open or close it. `/expand` prints the last run's details in full.
+*Settings → Details blocks* chooses whether they start collapsed or expanded.
 
 ## In a coding session
 Type a request in plain English, e.g. *"create a flask todo app with tests"*. CodeDroid plans, writes files,
@@ -68,7 +79,7 @@ runs commands, fixes errors and reports back. Greetings and simple questions get
 """ + "\n".join(f"- `{k}` — {v}" for k, v in SLASH_COMMANDS.items()) + """
 
 ## Shortcuts (chat prompt)
-`F1` help · `F2` model · `F3` provider · `F4` project · `F5` history · `F10` main menu · `Ctrl+L` clear · `Ctrl+D` leave chat
+`F1` help · `F6` details · `F2` model · `F3` provider · `F4` project · `F5` history · `F10` main menu · `Ctrl+L` clear · `Ctrl+D` leave chat
 
 ## API keys
 Set `NVIDIA_API_KEY`, `GEMINI_API_KEY`, `TAVILY_API_KEY` in your environment or `.env`, or use
@@ -87,6 +98,8 @@ SETTING_ROWS = [
     ("agent.command_timeout", "Command timeout (sec)", "int", (5, 86400)),
     ("agent.auto_approve", "Auto-approve", "choice", ["off", "edits", "all"]),
     ("ui.show_reasoning", "Show reasoning", "choice", ["on", "off"]),
+    ("ui.blocks", "Details blocks", "choice", ["collapsed", "expanded"]),
+    ("ui.touch", "Touch buttons", "choice", ["on", "off"]),
     ("ui.stream", "Live streaming", "choice", ["on", "off"]),
     ("ui.animations", "Animations", "choice", ["on", "off"]),
     ("search.fallback", "Search fallback", "choice", ["duckduckgo", "none"]),
@@ -122,6 +135,7 @@ class CodeDroidApp:
         self.boot_animation = boot_animation
         self._pending_resume: int | None = None
         self._chat_depth = 0
+        self.ui.mouse = self.settings.is_on("ui.touch")
 
     # ================================================================ small helpers
     def _in_chat(self) -> bool:
@@ -199,14 +213,20 @@ class CodeDroidApp:
                     return
                 continue
             last = idx
+            self.ui.can_home = True                      # sections get a touch "⌂ Home" button
             try:
                 result = sections[idx]()
+            except GoHome:
+                result = None
             except KeyboardInterrupt:
                 self.ui.warn("Interrupted.")
                 result = None
             except Exception as e:  # menu actions must never crash the app
                 self.ui.error(f"{e.__class__.__name__}: {e}")
                 result = None
+            finally:
+                self.ui.can_home = False
+                self.ui.defer_blocks = False
             if result == "quit":
                 self._goodbye()
                 return
@@ -458,7 +478,8 @@ class CodeDroidApp:
                     except OSError:
                         size = ""
                     opts.append((e.name, size))
-            idx = self.ui.select(f"Files {rel}", opts, cancel_value=None)
+            idx = self.ui.select(f"Files {rel}", opts, cancel_value=None,
+                                 back="← Up" if cur != root else "← Back")
             if idx is None:
                 if cur == root:
                     return None
@@ -535,26 +556,65 @@ class CodeDroidApp:
         name = self.project["name"] if self.project else "no-project"
         return [("class:hint", f"{name} "), ("class:prompt", "❯ ")]
 
-    def _toolbar(self):
+    def _blocks_fragments(self):
+        """The last run's collapsible blocks, drawn in their own window above the input (tap ▶ to open)."""
+        from prompt_toolkit.application import get_app
+        from prompt_toolkit.mouse_events import MouseEventType
+        blocks = self.ui.pending_blocks
         try:
-            from prompt_toolkit.application import get_app
+            width = get_app().output.get_size().columns
+        except Exception:
+            width = self.ui.width
+
+        def click(idx):
+            def handler(ev):
+                if ev.event_type == MouseEventType.MOUSE_UP:
+                    blocks[idx].open = not blocks[idx].open
+                    get_app().invalidate()
+                    return None
+                return NotImplemented
+            return handler
+
+        hint = " details · tap ▶ to open, ▼ to close · F6 all" if self.ui.mouse else " details · F6 opens / closes all"
+        lines, _ = block_lines(blocks, width, title=hint)
+        return blocks_pt(lines, click if self.ui.mouse else None)
+
+    def _toolbar(self):
+        from prompt_toolkit.application import get_app
+        from prompt_toolkit.mouse_events import MouseEventType
+        try:
             width = get_app().output.get_size().columns
         except Exception:
             width = 80
+
+        def button(label, cmd):
+            def handler(ev):
+                if ev.event_type == MouseEventType.MOUSE_UP:
+                    get_app().exit(result=cmd)
+                    return None
+                return NotImplemented
+            return ("class:toolbar.btn", f" {label} ", handler)
+
+        frags: list = []
+        if self.ui.mouse:
+            frags += [button("← Back", "/exit"), ("class:toolbar", " "), button("⌂ Home", "/menu"),
+                      ("class:toolbar", " "), button("? Help", "/help"), ("class:toolbar", " ")]
         model = self.providers.current_model()
-        if width >= 90:
+        if width >= 100:
             left = f" {self.providers.current.label} · {model} "
-            keys = " Enter send · Alt+Enter newline · F1 help · F10 menu "
-        elif width >= 56:
-            left = f" {model.split('/')[-1][:26]} "
-            keys = " Enter send · F1 help · F10 menu "
+            keys = " Enter send · Alt+Enter newline · F6 details · F10 home "
+        elif width >= 64:
+            left = f" {model.split('/')[-1][:22]} "
+            keys = " Enter send · F6 details "
         else:
-            left = f" {model.split('/')[-1][:18]} "
-            keys = " F1 help "
+            left, keys = "", ""
         n = running_count(self.db)
         if n:
             keys += f"· ⚙{n} "
-        return [("class:toolbar", left), ("class:toolbar.sep", "│"), ("class:toolbar", keys)]
+        if not frags and not left:
+            left = f" {model.split('/')[-1][:18]} "
+        return frags + [("class:toolbar", left), ("class:toolbar.sep", "│" if left and keys else ""),
+                        ("class:toolbar", keys)]
 
     def _read_input(self, session) -> str | None:
         if session is None:
@@ -566,11 +626,14 @@ class CodeDroidApp:
             except KeyboardInterrupt:
                 return None
         try:
-            return session.prompt(self._prompt_message(), bottom_toolbar=self._toolbar)
+            return session.prompt(self._prompt_message, bottom_toolbar=self._toolbar)
         except KeyboardInterrupt:
             return ""
         except EOFError:
             return None
+        finally:                                  # the blocks are frozen in the scrollback now
+            if self.ui.pending_blocks:
+                self.ui.last_blocks, self.ui.pending_blocks = self.ui.pending_blocks, []
 
     def _make_prompt_session(self):
         if not self.ui.interactive:
@@ -592,6 +655,11 @@ class CodeDroidApp:
         @kb.add("c-l")
         def _(e):
             e.app.exit(result="/clear")
+
+        @kb.add("f6")
+        def _(e):
+            toggle_all(self.ui.pending_blocks)
+            e.app.invalidate()
 
         # ---- paste handling -------------------------------------------------
         # A terminal without bracketed paste delivers each pasted line break as an Enter key press.
@@ -617,11 +685,21 @@ class CodeDroidApp:
             history=FileHistory(str(DATA_DIR / "prompt_history")),
             completer=WordCompleter(list(SLASH_COMMANDS), ignore_case=True, sentence=True),
             complete_while_typing=True, key_bindings=kb, style=Style.from_dict(PT_STYLE), multiline=True,
+            mouse_support=self.ui.mouse,
             prompt_continuation=lambda width, line_number, is_soft_wrap: [("class:hint", "┆ ".rjust(width))])
 
         def on_insert(_buf):
             last_insert["t"] = time.monotonic()
         session.default_buffer.on_text_insert += on_insert
+
+        # Blocks get a window of their own above the prompt (a multi-line prompt message loses mouse taps).
+        from prompt_toolkit.filters import Condition
+        from prompt_toolkit.layout import ConditionalContainer, HSplit, Layout, Window
+        from prompt_toolkit.layout.controls import FormattedTextControl
+        blocks_win = ConditionalContainer(Window(FormattedTextControl(self._blocks_fragments), dont_extend_height=True),
+                                          filter=Condition(lambda: bool(self.ui.pending_blocks)))
+        session.app.layout = Layout(HSplit([blocks_win, session.layout.container]),
+                                    focused_element=session.default_buffer)
         return session
 
     def chat_loop(self, session_id: int) -> str:
@@ -643,6 +721,14 @@ class CodeDroidApp:
             self.ui.info(f"Resumed — {len(history)} earlier messages. Last ones:")
             self._show_transcript(history[-4:])
         session = self._make_prompt_session()
+        self.ui.defer_blocks = session is not None
+        try:
+            return self._chat_input_loop(session, session_id)
+        finally:
+            self.ui.defer_blocks = False
+            self.ui.pending_blocks = []
+
+    def _chat_input_loop(self, session, session_id: int) -> str:
         while True:
             text = self._read_input(session)
             if text is None:
@@ -674,7 +760,7 @@ class CodeDroidApp:
             "/logs": lambda: self.cmd_logs(arg),
             "/tasks": self.show_tasks, "/status": self.show_status, "/git": self.cmd_git,
             "/new": self.cmd_new, "/clear": lambda: self.ui.console.clear(),
-            "/menu": lambda: "home", "/exit": lambda: "menu", "/quit": lambda: "quit",
+            "/expand": self.cmd_expand, "/menu": lambda: "home", "/exit": lambda: "menu", "/quit": lambda: "quit",
         }
         fn = handlers.get(cmd)
         if not fn:
@@ -689,7 +775,31 @@ class CodeDroidApp:
             self.ui.error(f"{cmd} failed: {e.__class__.__name__}: {e}")
         return None
 
+    def cmd_expand(self):
+        if not self.ui.last_blocks:
+            self.ui.info("No details from the last run.")
+            return
+        self.ui.print_blocks(self.ui.last_blocks)
+
+    @staticmethod
+    def _help_blocks() -> list[Block]:
+        """HELP_MD as collapsible sections (one per `## ` heading)."""
+        blocks: list[Block] = []
+        for raw in HELP_MD.splitlines():
+            if raw.startswith("## "):
+                blocks.append(Block(raw[3:].strip(), kind="help"))
+            elif blocks and raw.strip():
+                blocks[-1].body.append(raw.replace("**", "").replace("`", "").replace("*", ""))
+        for b in blocks:
+            b.meta = f"{len(b.body)} lines"
+        if blocks:
+            blocks[0].open = True
+        return blocks
+
     def show_help(self):
+        if self.ui.interactive:
+            self.ui.blocks_viewer("CodeDroid Help", self._help_blocks())
+            return
         self.ui.begin_screen("main", ["Settings", "Help"]) if not self._in_chat() else None
         self.ui.panel(Markdown(HELP_MD), "CodeDroid Help", border=WHITE)
         if not self._in_chat():
@@ -1270,6 +1380,7 @@ class CodeDroidApp:
             i = self.ui.select(label, spec, default=cur, accent=WHITE)
             if i is not None:
                 self.settings.set(key, spec[i])
+                self.ui.mouse = self.settings.is_on("ui.touch")
                 self.ui.flash(f"{label} = {spec[i]}")
             return
         lo, hi = spec

@@ -35,6 +35,8 @@ DEFAULT_SETTINGS = {
     "ui.animations": "on",
     "ui.stream": "on",
     "ui.show_reasoning": "on",
+    "ui.blocks": "collapsed",
+    "ui.touch": "on",
 }
 
 

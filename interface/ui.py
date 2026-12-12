@@ -23,6 +23,7 @@ from rich.text import Text
 from config.settings import TAGLINE, VERSION
 from core.executor import strip_tool_blocks  # noqa: F401  (re-exported for the interface)
 
+from .blocks import Block, block_lines, blocks_pt, blocks_rich, toggle_all
 from .theme import (ACTIVE_BG, BLUE, CYAN, DIM, EDGE, GREEN, GREY, MAGENTA, PT_STYLE, RED, RICH_THEME, WHITE,
                     YELLOW, banner_art, gradient)
 
@@ -32,6 +33,10 @@ RICH_STYLE = {"b": EDGE, "c": WHITE, "a": f"bold #000000 on {ACTIVE_BG}", "t": f
               "o": WHITE, "n": GREY}
 PT_KIND = {"b": "class:edge", "c": "class:cell", "a": "class:cell.active", "t": "class:title", "h": "class:hint",
            "o": "class:option", "n": "class:num", "s": "class:selected"}
+
+
+class GoHome(BaseException):
+    """Raised by the touch "⌂ Home" button; unwinds every menu back to the home grid."""
 
 
 def is_interactive() -> bool:
@@ -94,7 +99,7 @@ def grid_lines(labels: list[str], width: int, active: int | None, cols: int = 2,
 
 def list_lines(title: str, labels: list[str], hints: list[str], icons: list[str] | None, sel: int | None,
                start: int, page: int, width: int, footer: str = "", numbers: bool = True,
-               ) -> list[list[tuple[str, str, int | None]]]:
+               buttons: list[tuple[str, str]] | None = None) -> list[list[tuple]]:
     """A bordered list box. kinds: 'b' border, 's' selected row, 'o' option, 'n' number, 'h' hint."""
     n = len(labels)
     inner = width - 2
@@ -134,6 +139,18 @@ def list_lines(title: str, labels: list[str], hints: list[str], icons: list[str]
         lines.append(segs)
     if start + page < n:
         lines.append(text_row("↓ more"))
+    if buttons:                                         # touch row: [← Back | ⌂ Home]
+        nb = len(buttons)
+        base, extra = divmod(inner - (nb - 1), nb)
+        widths = [base + (1 if i < extra else 0) for i in range(nb)]
+        lines.append([("b", "├" + "┬".join("─" * w for w in widths) + "┤", None)])
+        row: list = [("b", "│", None)]
+        for i, ((key, label), w) in enumerate(zip(buttons, widths)):
+            row.append(("c", fit(label, w, "center"), key))
+            row.append(("b", "│", None))
+        lines.append(row)
+        lines.append([("b", "└" + "┴".join("─" * w for w in widths) + "┘", None)])
+        return lines
     if footer:
         lines.append(border("├", "┤"))
         lines.append(text_row(footer))
@@ -168,6 +185,11 @@ class UI:
         self.eof = False        # stdin exhausted in plain mode, so loops can end
         self.dirty = False      # something worth reading is on screen (don't wipe it unseen)
         self.used_rows = 0      # rows taken by the header drawn by begin_screen (for list paging)
+        self.mouse = True       # touch/mouse: tappable Back / Home / Cancel buttons and blocks
+        self.can_home = False   # show the "⌂ Home" button (set while inside a section)
+        self.defer_blocks = False   # True while a chat prompt can show blocks (else they print inline)
+        self.pending_blocks: list[Block] = []   # blocks produced by the last run, shown above the next prompt
+        self.last_blocks: list[Block] = []      # the previous run's blocks, for /expand
         self._flash: list[tuple[str, str]] = []
 
     @property
@@ -299,10 +321,33 @@ class UI:
                 return None
             return val.strip() or default
         from prompt_toolkit import prompt
+        from prompt_toolkit.application import get_app
+        from prompt_toolkit.key_binding import KeyBindings
+        from prompt_toolkit.mouse_events import MouseEventType
         from prompt_toolkit.styles import Style
+
+        def cancel(ev):
+            if ev.event_type == MouseEventType.MOUSE_UP:
+                get_app().exit(exception=KeyboardInterrupt)
+                return None
+            return NotImplemented
+
+        def toolbar():
+            frags = [("class:toolbar", " ")]
+            if self.mouse:
+                frags += [("class:toolbar.btn", " ✗ Cancel ", cancel), ("class:toolbar", "  ")]
+            return frags + [("class:toolbar", "Enter confirm · Esc cancel ")]
+
+        kb = KeyBindings()
+
+        @kb.add("escape", eager=True)
+        def _(e):
+            e.app.exit(exception=KeyboardInterrupt)
+
         try:
             val = prompt([("class:prompt", f"{message} "), ("class:hint", f"[{default}] " if default else ""),
-                          ("class:prompt", "❯ ")], style=Style.from_dict(PT_STYLE), is_password=secret)
+                          ("class:prompt", "❯ ")], style=Style.from_dict(PT_STYLE), is_password=secret,
+                         bottom_toolbar=toolbar, key_bindings=kb, mouse_support=self.mouse)
         except (EOFError, KeyboardInterrupt):
             return None
         return val.strip() or default
@@ -326,7 +371,7 @@ class UI:
             except KeyboardInterrupt:
                 return False
             return default if not raw else raw in ("y", "yes")
-        idx = self.select(question, ["Yes", "No"], default=0 if default else 1, cancel_value=None)
+        idx = self.select(question, ["Yes", "No"], default=0 if default else 1, cancel_value=None, nav=False)
         return idx == 0
 
     @staticmethod
@@ -336,15 +381,21 @@ class UI:
         return labels, hints
 
     def select(self, title: str, options: list[Option], default: int = 0, cancel_value=None,
-               footer: str = "↑/↓ move · Enter select · number jumps · Esc back",
-               accent: str = WHITE, icons: list[str] | None = None):
-        """Boxed list menu. Returns the selected index, or cancel_value on Esc/q/Ctrl-C."""
+               footer: str = "↑/↓ move · Enter select · ←/Esc back",
+               accent: str = WHITE, icons: list[str] | None = None,
+               back: str | None = "← Back", nav: bool = True):
+        """Boxed list menu. Returns the selected index, or cancel_value on Esc/q/←/Back button.
+
+        With touch on, a button row under the list offers `back` (returns cancel_value) and, inside a
+        section, "⌂ Home" (raises GoHome). Pass nav=False for yes/no style dialogs.
+        """
         labels, hints = self._split(options)
         if not labels:
             return cancel_value
         if not self.interactive:
             return self._select_plain(title, labels, hints, default, cancel_value)
-        return self._select_tui(title, labels, hints, default, cancel_value, footer, accent, icons)
+        return self._select_tui(title, labels, hints, default, cancel_value, footer, accent, icons,
+                                back if nav else None, nav)
 
     def grid_select(self, title: str, options: list[Option], default: int = 0, cancel_value=None,
                     footer: str = "←/→/↑/↓ move · Enter select · 1-4 jump · tap a cell"):
@@ -463,14 +514,14 @@ class UI:
         height = 2 + rows * cell_h + (rows - 1) + 1
         app = Application(layout=Layout(Window(FormattedTextControl(render), always_hide_cursor=True, height=height)),
                           key_bindings=kb, style=Style.from_dict(PT_STYLE), full_screen=False,
-                          erase_when_done=True, mouse_support=True)
+                          erase_when_done=True, mouse_support=self.mouse)
         app_ref["app"] = app
         try:
             return app.run()
         except (EOFError, KeyboardInterrupt):
             return cancel_value
 
-    def _select_tui(self, title, labels, hints, default, cancel_value, footer, accent, icons):
+    def _select_tui(self, title, labels, hints, default, cancel_value, footer, accent, icons, back="← Back", nav=True):
         from prompt_toolkit import Application
         from prompt_toolkit.formatted_text import FormattedText
         from prompt_toolkit.key_binding import KeyBindings
@@ -483,7 +534,13 @@ class UI:
         state = {"i": min(max(default, 0), n - 1)}
         width = self.width
         rows = self.console.size.height
-        page = max(3, min(n, rows - self.used_rows - 7, 18))
+        buttons = []
+        if nav and self.mouse:
+            if back:
+                buttons.append(("back", back))
+            if self.can_home:
+                buttons.append(("home", "⌂ Home"))
+        page = max(3, min(n, rows - self.used_rows - (10 if buttons else 8), 18))
         style = dict(PT_STYLE)
         if accent and accent != WHITE:                            # approval dialogs tint the selection
             style.update({"selected": f"bold #000000 bg:{accent}", "edge": accent})
@@ -495,8 +552,10 @@ class UI:
         def handler_for(idx):
             def handler(ev):
                 if ev.event_type == MouseEventType.MOUSE_UP:
-                    app_ref["app"].exit(result=idx)
+                    app_ref["app"].exit(result=idx)           # int = row, "back" / "home" = buttons
                     return None
+                if isinstance(idx, str):
+                    return NotImplemented
                 if ev.event_type == MouseEventType.SCROLL_UP:
                     state["i"] = max(0, state["i"] - 1)
                     return None
@@ -507,10 +566,13 @@ class UI:
             return handler
 
         def render():
-            lines = list_lines(title, labels, hints, icons, state["i"], start_for(state["i"]), page, width, footer)
+            lines = list_lines(title, labels, hints, icons, state["i"], start_for(state["i"]), page, width,
+                               "" if buttons else footer, buttons=buttons)
             frags = []
             for st, text, idx in self._pt_fragments(lines):
                 frags.append((st, text, handler_for(idx)) if idx is not None else (st, text))
+            if buttons:
+                frags.append(("class:hint", "\n " + fit(footer, width - 2).rstrip()))
             return FormattedText(frags)
 
         kb = KeyBindings()
@@ -560,20 +622,27 @@ class UI:
 
         @kb.add("escape", eager=True)
         @kb.add("q")
+        @kb.add("left")
+        @kb.add("backspace")
         @kb.add("c-c")
         @kb.add("c-d")
         def _(e):
-            e.app.exit(result=cancel_value)
+            e.app.exit(result="back")
 
-        height = page + 4 + (1 if footer else 1) + (2 if n > page else 0)
+        base = len(list_lines(title, labels, hints, icons, 0, 0, min(page, n), width, "" if buttons else footer,
+                              buttons=buttons))
+        height = base + (1 if buttons else 0) + (1 if n > page else 0)
         app = Application(layout=Layout(Window(FormattedTextControl(render), always_hide_cursor=True, height=height)),
                           key_bindings=kb, style=Style.from_dict(style), full_screen=False,
-                          erase_when_done=True, mouse_support=True)
+                          erase_when_done=True, mouse_support=self.mouse)
         app_ref["app"] = app
         try:
-            return app.run()
+            res = app.run()
         except (EOFError, KeyboardInterrupt):
             return cancel_value
+        if res == "home":
+            raise GoHome()
+        return cancel_value if res == "back" else res
 
     def filter_select(self, title: str, options: list[str], threshold: int = 15):
         """For long lists (models): optional substring filter, then arrow-key select. Returns str|None."""
@@ -592,6 +661,126 @@ class UI:
         idx = self.select(title, items)
         return None if idx is None else items[idx]
 
+    # ------------------------------------------------------------ collapsible blocks
+    def add_block(self, block: Block) -> None:
+        """Queue a block above the next chat prompt (tap ▶ to open it); print it inline when there is no prompt."""
+        if self.interactive and self.defer_blocks:
+            self.pending_blocks.append(block)
+        else:
+            b = Block(**{**block.__dict__, "open": True})
+            lines, _ = block_lines([b], self.width)
+            self.dirty = True
+            self.console.print(blocks_rich(lines))
+
+    def print_blocks(self, blocks: list[Block]) -> None:
+        """Print blocks fully expanded (the /expand command and non-interactive mode)."""
+        for b in blocks:
+            lines, _ = block_lines([Block(**{**b.__dict__, "open": True})], self.width, max_body=10 ** 6)
+            self.console.print(blocks_rich(lines))
+
+    def blocks_viewer(self, title: str, blocks: list[Block]) -> None:
+        """Full-screen list of collapsible sections: tap / Enter a header to open or close it."""
+        if not self.interactive:
+            self.print_blocks(blocks)
+            return
+        from prompt_toolkit import Application
+        from prompt_toolkit.application import get_app
+        from prompt_toolkit.data_structures import Point
+        from prompt_toolkit.formatted_text import FormattedText
+        from prompt_toolkit.key_binding import KeyBindings
+        from prompt_toolkit.layout import HSplit, Layout, ScrollOffsets, Window
+        from prompt_toolkit.layout.controls import FormattedTextControl
+        from prompt_toolkit.mouse_events import MouseEventType
+        from prompt_toolkit.styles import Style
+
+        state = {"i": 0, "rows": [0] * len(blocks)}
+
+        def width():
+            try:
+                return get_app().output.get_size().columns
+            except Exception:
+                return self.width
+
+        def click(idx):
+            def handler(ev):
+                if ev.event_type == MouseEventType.MOUSE_UP:
+                    state["i"] = idx
+                    blocks[idx].open = not blocks[idx].open
+                    return None
+                return NotImplemented
+            return handler
+
+        def render():
+            lines, rows = block_lines(blocks, width(), selected=state["i"], max_body=10 ** 6)
+            state["rows"] = rows
+            return FormattedText(blocks_pt(lines, click))
+
+        def cursor():
+            rows = state["rows"]
+            return Point(0, rows[state["i"]] if rows else 0)
+
+        def button(label, fn):
+            def handler(ev):
+                if ev.event_type == MouseEventType.MOUSE_UP:
+                    fn()
+                    return None
+                return NotImplemented
+            return ("class:toolbar.btn", f" {label} ", handler)
+
+        def nav():
+            frags = [("class:toolbar", " ")]
+            if self.mouse:
+                frags += [button("← Back", lambda: get_app().exit()), ("class:toolbar", " "),
+                          button("▾ Open all", lambda: [setattr(b, "open", True) for b in blocks]),
+                          ("class:toolbar", " "),
+                          button("▴ Close all", lambda: [setattr(b, "open", False) for b in blocks]),
+                          ("class:toolbar", " ")]
+            return FormattedText(frags + [("class:toolbar", "↑/↓ move · Enter open/close · Esc back ")])
+
+        kb = KeyBindings()
+        n = len(blocks)
+
+        @kb.add("up")
+        @kb.add("k")
+        def _(e):
+            state["i"] = max(0, state["i"] - 1)
+
+        @kb.add("down")
+        @kb.add("j")
+        def _(e):
+            state["i"] = min(n - 1, state["i"] + 1)
+
+        @kb.add("enter")
+        @kb.add("space")
+        @kb.add("right")
+        def _(e):
+            blocks[state["i"]].open = not blocks[state["i"]].open
+
+        @kb.add("a")
+        def _(e):
+            toggle_all(blocks)
+
+        @kb.add("escape", eager=True)
+        @kb.add("q")
+        @kb.add("left")
+        @kb.add("backspace")
+        @kb.add("c-c")
+        @kb.add("c-d")
+        def _(e):
+            e.app.exit()
+
+        body = Window(FormattedTextControl(render, focusable=True, get_cursor_position=cursor), wrap_lines=False,
+                      always_hide_cursor=True, scroll_offsets=ScrollOffsets(top=1, bottom=2))
+        root = HSplit([Window(FormattedTextControl([("class:title", f" {title}")]), height=1),
+                       Window(height=1, char="─", style="class:edge"), body,
+                       Window(FormattedTextControl(nav), height=1, style="class:toolbar")])
+        app = Application(layout=Layout(root, focused_element=body), key_bindings=kb, full_screen=True,
+                          style=Style.from_dict(PT_STYLE), mouse_support=self.mouse)
+        try:
+            app.run()
+        except (EOFError, KeyboardInterrupt):
+            pass
+
     # ------------------------------------------------------------ approvals
     def approve(self, kind: str, summary: str, detail: str = "", allow_session: bool = True) -> str:
         """Show an approval dialog. Returns 'yes', 'no' or 'session' (auto-approve edits)."""
@@ -608,5 +797,5 @@ class UI:
         opts = ["Yes, do it", "No, skip"]
         if allow_session and kind == "edit":
             opts.append("Yes, and auto-approve file edits this session")
-        idx = self.select("Approve?", opts, default=1, cancel_value=1, accent=color)
+        idx = self.select("Approve?", opts, default=1, cancel_value=1, accent=color, nav=False)
         return {0: "yes", 1: "no", 2: "session"}.get(idx, "no")

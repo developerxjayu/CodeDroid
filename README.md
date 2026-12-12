@@ -44,6 +44,19 @@ or tap a cell; Esc = back):
   *Sessions* = new/old sessions, *Files* = browse, view and edit (uses `$EDITOR`, falls back to nano/vim), *Settings* = project info, git, tests, processes, rename, remove.
 - **Settings** (global) — AI provider, AI model, API keys, web search, agent/UI options, reset, hard reset, help.
 
+**Navigation:** every list has a touch button row, `← Back` (and `⌂ Home` inside a section); text prompts have `✗ Cancel`;
+the chat toolbar has `← Back · ⌂ Home · ? Help`. Keyboard: Esc / ← / Backspace. *Settings → Touch buttons* turns them off.
+
+**Details blocks:** thinking, the plan and command output are collapsible blocks above the prompt:
+
+```
+▼ Thinking                               2 lines
+  │ I should create hi.py
+  │ then run it
+▶ ✓ run_command  $ python hi.py          exit 0 · 2 lines
+```
+Tap a header (or press `F6` for all) to open/close. `/expand` prints the last run's details in full; Help is a collapsible list too.
+
 Chats and sessions print below the boxes like a terminal: `❯` for you, `◆ codedroid` for replies, one collapsed
 `[✓] tool  target` line per tool call.
 

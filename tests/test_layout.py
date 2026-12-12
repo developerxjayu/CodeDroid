@@ -109,3 +109,126 @@ def test_list_select_keyboard_and_cancel():
     assert run_keys("\x1b[B\x1b[B\r", lambda: ui.select("Chats", opts)) == 2
     assert run_keys("2", lambda: ui.select("Chats", opts)) == 1
     assert run_keys("q", lambda: ui.select("Chats", opts, cancel_value=None)) is None
+
+
+# ----------------------------------------------------------------- touch: Back / Home / Cancel buttons
+from interface.blocks import Block, block_lines, blocks_rich, toggle_all  # noqa: E402
+from interface.ui import GoHome  # noqa: E402
+
+
+def click(x, y):
+    """SGR mouse press + release at 0-based (x, y)."""
+    return f"\x1b[<0;{x + 1};{y + 1}M\x1b[<0;{x + 1};{y + 1}m"
+
+
+def row_of(lines, key):
+    for r, segs in enumerate(lines):
+        if any(i == key for _, _, i in segs):
+            return r, next(sum(cell_len(t) for _, t, _ in segs[:k]) + 1 for k, (_, _, i) in enumerate(segs) if i == key)
+    raise AssertionError(key)
+
+
+def test_list_box_has_a_touch_button_row_of_exact_width():
+    lines = list_lines("T", ["a", "b"], ["", ""], None, 0, 0, 5, 40, buttons=[("back", "← Back"), ("home", "⌂ Home")])
+    assert widths(lines) == {40}
+    plain = rich_text(lines).plain
+    assert "← Back" in plain and "⌂ Home" in plain and "┬" in plain and plain.rstrip().endswith("┘")
+
+
+def test_back_button_tap_returns_cancel_value_and_home_raises():
+    ui = make_ui()
+    opts = [("one", ""), ("two", "")]
+    ui.mouse, ui.can_home = True, True
+    lines = list_lines("T", ["one", "two"], ["", ""], None, 0, 0, 3, ui.width,
+                       buttons=[("back", "← Back"), ("home", "⌂ Home")])
+    y, x = row_of(lines, "back")
+    assert run_keys(click(x + 2, y), lambda: ui.select("T", opts, cancel_value="CANCELLED")) == "CANCELLED"
+    y, x = row_of(lines, "home")
+    with pytest.raises(GoHome):
+        run_keys(click(x + 2, y), lambda: ui.select("T", opts))
+    y, x = row_of(lines, 1)                                            # tapping a row selects it
+    assert run_keys(click(x + 3, y), lambda: ui.select("T", opts)) == 1
+
+
+def test_no_home_button_outside_sections_and_none_when_touch_is_off():
+    ui = make_ui()
+    ui.mouse, ui.can_home = True, False
+    seen = {}
+    orig = ui._pt_fragments
+    ui._pt_fragments = lambda lines: seen.setdefault("text", " ".join(t for l in lines for _, t, _ in l)) and orig(lines)
+    run_keys("\r", lambda: ui.select("T", ["a"]))
+    assert "Back" in seen["text"] and "Home" not in seen["text"]
+    ui.mouse = False
+    seen.clear()
+    run_keys("\r", lambda: ui.select("T", ["a"]))
+    assert "Back" not in seen["text"]
+
+
+def test_left_arrow_and_backspace_also_go_back():
+    ui = make_ui()
+    assert run_keys("\x1b[D", lambda: ui.select("T", ["a", "b"], cancel_value=None)) is None
+    assert run_keys("\x7f", lambda: ui.select("T", ["a", "b"], cancel_value=None)) is None
+
+
+def test_tapping_a_grid_cell_selects_it():
+    ui = make_ui()
+    # tall cells (cell_h=3): rows 1-3 first row of cells, 5-7 second; second column starts past the middle
+    assert run_keys(click(60, 6), lambda: ui.grid_select("MENU", GRID)) == 3
+    assert run_keys(click(10, 2), lambda: ui.grid_select("MENU", GRID)) == 0
+
+
+def test_ask_can_be_cancelled_with_esc_and_the_cancel_button():
+    ui = make_ui()
+    assert run_keys("hello\r", lambda: ui.ask("Name")) == "hello"
+    assert run_keys("\x1b", lambda: ui.ask("Name")) is None
+    assert run_keys("\x03", lambda: ui.ask("Name")) is None
+
+
+# ----------------------------------------------------------------- collapsible blocks
+def test_block_layout_collapsed_and_expanded():
+    b = [Block("Thinking", ["line one", "line two"], "2 lines", kind="thinking"),
+         Block("run_command  $ ls", ["a", "b", "c"], "exit 0 · 3 lines", "ok", "command", open=True)]
+    lines, rows = block_lines(b, 50)
+    plain = blocks_rich(lines).plain.splitlines()
+    assert plain[0].startswith("▶ Thinking") and plain[0].rstrip().endswith("2 lines")
+    assert plain[1].startswith("▼ ✓ run_command") and plain[2].startswith("  │ a")
+    assert rows == [0, 1] and len(plain) == 5 and all(len(l) <= 50 for l in plain)
+    assert toggle_all(b) is True and all(x.open for x in b)
+    assert toggle_all(b) is False and not any(x.open for x in b)
+
+
+def test_long_blocks_are_wrapped_and_capped():
+    b = [Block("t", ["word " * 60] + [f"l{i}" for i in range(80)], open=True)]
+    lines, _ = block_lines(b, 40, max_body=10)
+    plain = blocks_rich(lines).plain.splitlines()
+    assert len(plain) == 1 + 10 + 1 and "more lines" in plain[-1] and all(len(l) <= 40 for l in plain)
+
+
+def test_viewer_toggles_with_keys():
+    ui = make_ui()
+    blocks = [Block("A", ["x"]), Block("B", ["y"])]
+    run_keys("\r\x1b[B\rq", lambda: ui.blocks_viewer("Help", blocks))       # Enter, down, Enter, quit
+    assert [b.open for b in blocks] == [True, True]
+    blocks = [Block("A", ["x"]), Block("B", ["y"])]
+    run_keys("\r\r\x1b[Bq", lambda: ui.blocks_viewer("Help", blocks))       # open then close A
+    assert [b.open for b in blocks] == [False, False]
+    blocks = [Block("A", ["x"]), Block("B", ["y"])]
+    run_keys("aq", lambda: ui.blocks_viewer("Help", blocks))                  # 'a' opens everything
+    assert all(b.open for b in blocks)
+
+
+def test_viewer_header_tap_toggles_a_block():
+    ui = make_ui()
+    blocks = [Block("A", ["x"]), Block("B", ["y"])]
+    # rows: 0 title, 1 rule, 2 header A, 3 header B -> tap header B, then quit
+    run_keys(click(5, 3) + "q", lambda: ui.blocks_viewer("Help", blocks))
+    assert [b.open for b in blocks] == [False, True]
+
+
+def test_add_block_prints_expanded_without_a_prompt_and_queues_with_one():
+    ui = UI(Console(file=io.StringIO(), width=60, height=30, theme=RICH_THEME), interactive=False)
+    ui.add_block(Block("Thinking", ["secret thought"], "1 line"))
+    assert "▼ Thinking" in ui.console.file.getvalue() and "secret thought" in ui.console.file.getvalue()
+    ui.interactive, ui.defer_blocks = True, True
+    ui.add_block(Block("Thinking", ["queued"]))
+    assert len(ui.pending_blocks) == 1 and not ui.pending_blocks[0].open

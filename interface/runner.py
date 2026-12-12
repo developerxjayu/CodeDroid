@@ -5,9 +5,8 @@ import json
 import textwrap
 from pathlib import Path
 
-from rich import box as rich_box
 from rich.padding import Padding
-from rich.panel import Panel
+from rich.live import Live
 from rich.text import Text
 
 from config.settings import BACKUP_DIR, DATA_DIR
@@ -17,6 +16,7 @@ from providers.base import ProviderError
 from tools.base import ToolContext, default_registry
 
 from .animations import StreamView
+from .blocks import Block, count_meta
 from .theme import DIM, EDGE, GREEN, GREY, RED, WHITE, YELLOW
 from .ui import UI
 
@@ -57,6 +57,8 @@ class AgentRunner:
         self._live_lines = 0
         self._last_prose = ""
         self._pending: dict | None = None
+        self._live: Live | None = None
+        self._tail: list[str] = []
 
     # ---- approvals ---------------------------------------------------------
     def _approve(self, kind: str, summary: str, detail: str) -> bool:
@@ -81,14 +83,26 @@ class AgentRunner:
             project_id=project["id"], log_dir=DATA_DIR / "logs" / project["name"])
 
     def _on_cmd_output(self, line: str):
+        """Command output streams into a small transient tail; the full text ends up in a collapsible block."""
         self._live_lines += 1
-        if self._live_lines <= MAX_LIVE_LINES:
-            self.ui.console.print(Text("   │ " + line.rstrip("\n")[:160], style=DIM), highlight=False)
-        elif self._live_lines == MAX_LIVE_LINES + 1:
-            self.ui.console.print(Text("   │ …", style=DIM))
+        self._tail = (self._tail + [line.rstrip("\n")[:160]])[-5:]
+        c = self.ui.console
+        if not c.is_terminal:
+            return
+        if self._live is None:
+            self._live = Live(console=c, refresh_per_second=8, transient=True)
+            self._live.start()
+        self._live.update(Text("\n".join("   │ " + l for l in self._tail), style=DIM))
+
+    def _end_live(self):
+        if self._live:
+            self._live.stop()
+            self._live = None
+        self._tail = []
 
     # ---- event rendering ---------------------------------------------------
     def _close_stream(self):
+        self._end_live()
         if self._stream:
             self._stream.__exit__(None, None, None)
             self._stream = None
@@ -99,9 +113,8 @@ class AgentRunner:
             c.print(Text(f"[◈] {p['text']}", style=f"bold {GREY}"))
         elif kind == "plan":
             if len(p["tasks"]) >= 2:
-                c.print(Text("[▤] plan", style=f"bold {WHITE}"))
-                for i, t in enumerate(p["tasks"], 1):
-                    c.print(Text(f"    {i}. {t}", style=GREY))
+                self._block("Plan", [f"{i}. {t}" for i, t in enumerate(p["tasks"], 1)],
+                            count_meta(len(p["tasks"]), "step"), kind="plan")
         elif kind == "step":
             self._close_stream()
             self._stream = StreamView(c, enabled=self.settings.is_on("ui.stream"),
@@ -123,8 +136,6 @@ class AgentRunner:
         elif kind == "tool_call":
             self._live_lines = 0
             self._pending = p
-            if p["name"] not in QUIET_TOOLS:          # commands stream output, so show the call right away
-                self._flush_call("·")
         elif kind == "tool_result":
             self._render_result(p)
         elif kind == "warning":
@@ -149,20 +160,17 @@ class AgentRunner:
                 line.append("  — " + note, style=DIM)
             self.ui.console.print(line)
 
+    def _block(self, title: str, body: list[str], meta: str = "", mark: str = "", kind: str = "info"):
+        """Hand a collapsible block to the UI (shown above the next prompt, or printed when there is none)."""
+        self.ui.add_block(Block(title, body, meta, mark, kind,
+                                open=self.settings.get("ui.blocks") == "expanded"))
+
     def _show_reasoning(self, reasoning: str):
         if not reasoning or not self.settings.is_on("ui.show_reasoning"):
             return
-        width = max(self.ui.console.size.width - 8, 24)
-        lines: list[str] = []
-        for raw in reasoning.splitlines():
-            lines.extend(textwrap.wrap(raw, width) or [""])
-        lines = [l for l in lines if l.strip()]
-        hidden = max(0, len(lines) - 14)
-        shown = lines[-14:]
-        head = f"[…] reasoning{f' (+{hidden} earlier lines)' if hidden else ''}"
-        self.ui.console.print(Text(head, style=DIM))
-        for l in shown:
-            self.ui.console.print(Text("  ┆ " + l, style=f"italic {DIM}"))
+        lines = [l for l in reasoning.splitlines() if l.strip()]
+        if lines:
+            self._block("Thinking", lines, count_meta(len(lines)), kind="thinking")
 
     @staticmethod
     def _md(text: str):
@@ -170,31 +178,28 @@ class AgentRunner:
         return Markdown(text, code_theme="monokai") if len(text) < 3000 else Text(text)
 
     def _render_result(self, p: dict):
+        """Quiet tools collapse to one `[✓] tool target` line; bulky output becomes a collapsible block."""
+        self._end_live()
         c = self.ui.console
         lines = p["output"].splitlines()
-        if p["ok"] and p["name"] in QUIET_TOOLS:
-            first = next((l for l in lines if l.strip()), "ok")
-            if self._pending:                       # one collapsed line per quiet tool
-                self._flush_call("✓", GREEN, first[:80] + ("…" if len(first) > 80 else ""))
+        first = next((l for l in lines if l.strip()), "ok" if p["ok"] else "failed")
+        note = first[:80] + ("…" if len(first) > 80 else "")
+        if p["name"] in QUIET_TOOLS:
+            if self._pending:
+                self._flush_call("✓" if p["ok"] else "✗", GREEN if p["ok"] else RED, note)
             else:
-                c.print(Text(f"  [✓] {first[:110]}" + ("…" if len(first) > 110 else ""), style=DIM))
+                c.print(Text(f"  [{'✓' if p['ok'] else '✗'}] {note}", style=DIM))
+            if p["ok"]:
+                return
+            self._block(p["name"], lines, count_meta(len(lines)), "fail", "command")
             return
-        if self._pending:
-            self._flush_call("✓" if p["ok"] else "✗", GREEN if p["ok"] else RED)
-        if self._live_lines and p["ok"] and p["name"] == "run_command" and self._live_lines <= MAX_LIVE_LINES:
-            c.print(Text(f"  [✓] {p['name']} finished" + (f" · {lines[-1].strip()[:60]}" if lines and lines[-1].startswith("[exit") else ""),
-                         style=DIM))
-            return
-        shown = lines[:12] if p["ok"] else lines[-12:]
-        if self._live_lines and not p["ok"]:
-            shown = lines[-4:]
-        if len(lines) > 12 and not (self._live_lines and not p["ok"]):
-            shown.append(f"… ({len(lines) - 12} more lines sent to the agent)") if p["ok"] else shown.insert(
-                0, f"… ({len(lines) - 12} earlier lines sent to the agent)")
-        color = GREEN if p["ok"] else RED
-        c.print(Panel(Text("\n".join(shown), style=GREY), border_style=EDGE, padding=(0, 1), box=rich_box.SQUARE,
-                      title=Text(f" [{'✓' if p['ok'] else '✗'}] {p['name']} ", style=f"bold {color}"),
-                      title_align="left"))
+        call, self._pending = self._pending, None
+        title = p["name"] + (("  " + brief(p["name"], call["args"])) if call else "")
+        tail = lines[-1].strip() if lines and lines[-1].startswith("[exit") else ""
+        meta = (tail.strip("[]") + " · " if tail else "") + count_meta(len(lines))
+        if not p["ok"]:
+            c.print(Text.assemble(("[✗] ", f"bold {RED}"), (title, WHITE)))
+        self._block(title, lines or ["(no output)"], meta, "ok" if p["ok"] else "fail", "command")
 
     # ---- run ---------------------------------------------------------------
     def build_config(self) -> AgentConfig:

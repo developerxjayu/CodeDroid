@@ -8,7 +8,8 @@ import interface.app as app_mod
 from config.settings import Settings
 from interface.app import HOME_MENU, PROJECT_MENU, SCRATCH, SLASH_COMMANDS, CodeDroidApp
 from interface.theme import RICH_THEME
-from interface.ui import UI, strip_tool_blocks
+from interface.blocks import Block
+from interface.ui import GoHome, UI, strip_tool_blocks
 from providers import ProviderManager
 from tests.conftest import ScriptedProvider, tool_block
 from tools import web as webtool
@@ -37,8 +38,11 @@ class ScriptedUI(UI):
         self.log.append(title)
         ans = self._pop(f"select {title!r}")
         labels = [o[0] if isinstance(o, tuple) else o for o in options]
+        self.select_kw = kw
         if ans == "CANCEL":
             return cancel_value
+        if ans == "HOME":                         # the touch "⌂ Home" button
+            raise GoHome()
         if isinstance(ans, int):
             assert 0 <= ans < len(labels), f"{ans} out of range for {title}"
             return ans
@@ -513,3 +517,106 @@ def test_every_advertised_slash_command_is_handled(chat, monkeypatch):
 
 def test_strip_tool_blocks():
     assert strip_tool_blocks("Hi\n" + tool_block("x") + "\nbye") == "Hi\n\nbye"
+
+
+# ----------------------------------------------------------------- navigation: Back / Home / touch
+def test_home_button_unwinds_every_menu_to_the_home_grid(make_app, db, tmp_path):
+    db.create_project("proj", str(tmp_path / "proj"))
+    app, ui = make_app([PROJECTS, "proj", 0, "HOME", CHAT, "HOME", SETTINGS, "HOME", EXIT, True])
+    run_menu(app)
+    assert "Goodbye" in ui.text() and ui.can_home is False
+
+
+def test_back_unwinds_exactly_one_level(make_app, db, tmp_path):
+    db.create_project("proj", str(tmp_path / "proj"))
+    # Sessions -> Back (to project menu) -> Files -> Back -> project Back -> projects Back -> home
+    app, ui = make_app([PROJECTS, "proj", 0, "CANCEL", 1, "CANCEL", "CANCEL", "CANCEL", EXIT, True])
+    run_menu(app)
+    assert ui.log[:6] == ["MENU", "Projects", "PROJECT · proj", "Sessions", "PROJECT · proj", "Files /"]
+    assert ui.log[6:9] == ["PROJECT · proj", "Projects", "MENU"] and "Goodbye" in ui.text()
+
+
+def test_files_shows_up_label_inside_a_subfolder(make_app, db, tmp_path):
+    root = tmp_path / "fp"
+    (root / "sub").mkdir(parents=True)
+    db.create_project("fp", str(root))
+    labels = []
+    orig = ScriptedUI.select
+
+    def spy(self, title, options, *a, **k):
+        if title.startswith("Files"):
+            labels.append((title, k.get("back")))
+        return orig(self, title, options, *a, **k)
+    ScriptedUI.select = spy
+    try:
+        app, ui = make_app([PROJECTS, "fp", 1, "sub/", "CANCEL", "CANCEL", "CANCEL", "CANCEL", EXIT, True])
+        run_menu(app)
+    finally:
+        ScriptedUI.select = orig
+    assert labels[0][1] == "← Back" and labels[1] == ("Files /sub/", "← Up")
+
+
+def test_touch_setting_switches_buttons_off_and_on(make_app):
+    app, ui = make_app([SETTINGS, "Touch buttons", "off", "CANCEL", EXIT, True])
+    run_menu(app)
+    assert app.settings.get("ui.touch") == "off" and ui.mouse is False
+    app, ui = make_app([SETTINGS, "Touch buttons", "on", "CANCEL", EXIT, True])
+    run_menu(app)
+    assert ui.mouse is True
+
+
+def test_chat_toolbar_has_back_home_help_buttons_only_with_touch_on(make_app):
+    app, ui = make_app()
+    text = "".join(f[1] for f in app._toolbar())
+    assert "← Back" in text and "⌂ Home" in text and "? Help" in text
+    assert sum(1 for f in app._toolbar() if len(f) == 3) == 3          # each button has a tap handler
+    ui.mouse = False
+    assert "← Back" not in "".join(f[1] for f in app._toolbar())
+
+
+# ----------------------------------------------------------------- collapsible details blocks
+def test_command_output_becomes_a_collapsible_block_not_a_wall_of_text(make_app, db, tmp_path):
+    replies = ['["run it", "check"]', tool_block("run_command", command="printf 'a\\nb\\nc\\n'"),
+               tool_block("finish", summary="ran it")]
+    app, ui = make_app([CHAT, 0, EXIT, True], replies=replies)
+    app.settings.set("agent.auto_approve", "all")
+    lines = iter(["create a script that prints three lines and run it", "/menu"])
+    app._read_input = lambda session: next(lines)
+    run_menu(app)
+    out = ui.text()
+    assert "▼ ✓ run_command" in out and "  │ " in out          # no prompt -> printed expanded
+    assert "[✓] done" in out
+
+
+def test_blocks_wait_above_the_prompt_and_tapping_toggles_them(make_app):
+    from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
+    from prompt_toolkit.data_structures import Point
+    app, ui = make_app()
+    assert "".join(f[1] for f in app._prompt_message()).endswith("❯ ")
+    ui.pending_blocks = [Block("Thinking", ["a", "b"], "2 lines"), Block("run_command", ["x"], "1 line", "ok")]
+    frags = app._blocks_fragments()
+    text = "".join(f[1] for f in frags)
+    assert "▶ Thinking" in text and "▶ ✓ run_command" in text
+    handlers = [f[2] for f in frags if len(f) == 3]
+    assert handlers and not ui.pending_blocks[0].open
+    ev = MouseEvent(Point(0, 0), MouseEventType.MOUSE_UP, MouseButton.LEFT, frozenset())
+    handlers[0](ev)                                    # the first handler belongs to block 0's header
+    assert ui.pending_blocks[0].open and not ui.pending_blocks[1].open
+    assert "▼ Thinking" in "".join(f[1] for f in app._blocks_fragments())
+
+
+def test_expand_prints_the_last_runs_details_in_full(make_app):
+    app, ui = make_app()
+    app.handle_command("/expand")
+    assert "No details" in ui.text()
+    ui.last_blocks = [Block("Thinking", ["deep thought " + "x" * 10], "1 line")]
+    app.handle_command("/expand")
+    assert "▼ Thinking" in ui.text() and "deep thought" in ui.text()
+
+
+def test_help_is_split_into_collapsible_sections(make_app):
+    blocks = CodeDroidApp._help_blocks()
+    titles = [b.title for b in blocks]
+    assert "Moving around" in titles and len(blocks) >= 4
+    assert blocks[0].open and not any(b.open for b in blocks[1:])
+    assert all(b.body and b.meta.endswith("lines") for b in blocks)
