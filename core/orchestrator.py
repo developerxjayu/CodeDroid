@@ -119,8 +119,22 @@ STALL_NUDGE_HARD = (
     "Use whichever tool performs the next step. If you are truly finished or blocked, call finish.")
 
 
+# Appended to the system prompt. "medium" adds nothing, so the default behaviour is unchanged.
+EFFORT_PROMPTS = {
+    "low": ("Effort: LOW. Be quick and direct. Do only what was asked, skip optional exploration and extras, "
+            "and keep every reply short."),
+    "medium": "",
+    "high": ("Effort: HIGH. Read the relevant files before changing them, handle edge cases, and verify your work "
+             "by running it (or its tests) before you finish."),
+    "max": ("Effort: MAX. Be exhaustive. Investigate the project thoroughly, weigh alternatives, verify everything "
+            "by actually running it, then review your own changes for bugs. Finish only when you are confident "
+            "the result fully meets the request."),
+}
+
+
 @dataclass
 class AgentConfig:
+    effort: str = "medium"        # low | medium | high | max (see EFFORT_PROMPTS)
     max_steps: int = 0            # 0 = unlimited
     max_retries: int = 3          # consecutive failures tolerated before aborting
     max_tokens: int = 8192        # per-reply output limit sent to the provider
@@ -176,7 +190,9 @@ class Agent:
         plan = "\n".join(f"{i}. [{t['status']}] {t['title']}" for i, t in enumerate(tasks, 1)) \
             or "(no plan: respond directly)"
         env = f"{platform.system()} {platform.machine()}, Python {platform.python_version()}"
-        return SYSTEM_PROMPT.format(root=self.ctx.root, env=env, tools=self.registry.describe(), plan=plan)
+        prompt = SYSTEM_PROMPT.format(root=self.ctx.root, env=env, tools=self.registry.describe(), plan=plan)
+        effort = EFFORT_PROMPTS.get(self.config.effort, "")
+        return f"{prompt}\n\n{effort}" if effort else prompt
 
     def _project_context(self) -> str:
         try:

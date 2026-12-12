@@ -9,7 +9,7 @@ from rich.padding import Padding
 from rich.live import Live
 from rich.text import Text
 
-from config.settings import BACKUP_DIR, DATA_DIR
+from config.settings import BACKUP_DIR, DATA_DIR, DEFAULT_EFFORT, normalize_effort
 from core.executor import strip_tool_blocks
 from core.orchestrator import Agent, AgentConfig, RunResult
 from providers.base import ProviderError
@@ -53,6 +53,7 @@ class AgentRunner:
         self.providers = providers
         self.registry = registry or default_registry()
         self.session_auto_edits = False
+        self.effort: str | None = None          # per-chat override from `//`; None = Settings default
         self._stream: StreamView | None = None
         self._live_lines = 0
         self._last_prose = ""
@@ -210,11 +211,18 @@ class AgentRunner:
         self._block(title, lines or ["(no output)"], meta, "ok" if p["ok"] else "fail", "command")
 
     # ---- run ---------------------------------------------------------------
+    def current_effort(self) -> str:
+        """This chat's effort (set with `//`), else the default from Settings."""
+        return (normalize_effort(self.effort) or normalize_effort(self.settings.get("agent.effort"))
+                or DEFAULT_EFFORT)
+
     def build_config(self) -> AgentConfig:
-        return AgentConfig(max_steps=self.settings.get_int("agent.max_steps", 0),
+        effort = self.current_effort()
+        return AgentConfig(effort=effort, max_steps=self.settings.get_int("agent.max_steps", 0),
                            max_retries=self.settings.get_int("agent.max_retries", 3),
                            max_tokens=self.settings.get_int("agent.max_tokens", 8192),
-                           planning=self.settings.is_on("agent.planning"),
+                           # low effort skips the separate planning call (one task, no extra round trip)
+                           planning=self.settings.is_on("agent.planning") and effort != "low",
                            stream=self.settings.is_on("ui.stream"))
 
     def run(self, request: str, project: dict, session_id: int) -> RunResult | None:

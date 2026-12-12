@@ -13,7 +13,8 @@ from rich.text import Text
 
 from config import reset as reset_mod
 from config import settings as cfg
-from config.settings import DATA_DIR, KEY_NAMES, PROJECTS_DIR, TAGLINE, VERSION, Settings, get_key, mask
+from config.settings import (DATA_DIR, EFFORT_LEVELS, KEY_NAMES, PROJECTS_DIR, TAGLINE, VERSION, Settings, get_key,
+                             mask, normalize_effort)
 from database.db import Database
 from providers.base import ProviderError
 from providers.manager import ProviderManager
@@ -40,6 +41,7 @@ HIDDEN_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".mypy_ca
 
 SLASH_COMMANDS = {
     "/help": "show help", "/model": "switch model  (/model <id>)", "/provider": "switch provider  (/provider <name>)",
+    "/effort": "how hard the agent works  (// opens the list, or /effort low|medium|high|max)",
     "/project": "project menu  (/project list|new <name>|open <name>|info)", "/search": "web search  (/search <query>)",
     "/test": "run project tests", "/history": "conversation history", "/settings": "settings menu",
     "/ps": "list background processes", "/start": "start a background process  (/start <name> [command])",
@@ -75,6 +77,11 @@ runs commands, fixes errors and reports back. Greetings and simple questions get
 - File edits show a diff and a backup is made first. Destructive commands always ask.
 - Servers and bots run in the background: say *"start the telegram bot"* / *"stop the telegram bot"*.
 
+## Effort
+Type **//** (two slashes) to pick how hard the agent works on this chat: **low · medium · high · max**.
+Low skips the planning step and keeps replies short; high and max inspect first and verify by running the result.
+The default for new chats is *Settings → Default effort*. `//high` or `/effort high` sets it directly.
+
 ## Slash commands
 """ + "\n".join(f"- `{k}` — {v}" for k, v in SLASH_COMMANDS.items()) + """
 
@@ -95,6 +102,7 @@ SETTING_ROWS = [
     ("agent.max_tokens", "Max reply tokens", "int", (256, 10 ** 8)),
     ("agent.max_retries", "Retries after failures", "int", (0, 10 ** 6)),
     ("agent.planning", "Plan tasks first", "choice", ["on", "off"]),
+    ("agent.effort", "Default effort", "choice", list(EFFORT_LEVELS)),
     ("agent.command_timeout", "Command timeout (sec)", "int", (5, 86400)),
     ("agent.auto_approve", "Auto-approve", "choice", ["off", "edits", "all"]),
     ("ui.show_reasoning", "Show reasoning", "choice", ["on", "off"]),
@@ -105,6 +113,30 @@ SETTING_ROWS = [
     ("search.fallback", "Search fallback", "choice", ["duckduckgo", "none"]),
 ]
 PASTE_GAP = 0.04   # seconds; an Enter this soon after typing is part of a paste, not a submit
+
+
+def _make_chat_completer():
+    """`/` lists the commands, `//` lists the effort levels (each with a one-line description)."""
+    from prompt_toolkit.completion import Completer, Completion
+
+    class ChatCompleter(Completer):
+        def get_completions(self, document, complete_event):
+            text = document.text_before_cursor
+            if "\n" in text or not text.startswith("/"):
+                return
+            low = text.lower()
+            if low.startswith("//"):
+                word = low[2:]
+                for level, desc in EFFORT_LEVELS.items():
+                    if level.startswith(word):
+                        yield Completion("//" + level, start_position=-len(text), display="//" + level,
+                                         display_meta=desc)
+                return
+            for cmd, desc in SLASH_COMMANDS.items():
+                if cmd.startswith(low):
+                    yield Completion(cmd, start_position=-len(text), display=cmd, display_meta=desc.split("  (")[0])
+
+    return ChatCompleter()
 
 
 def slugify(name: str) -> str:
@@ -595,12 +627,13 @@ class CodeDroidApp:
             frags += [button("← Back", "/exit"), ("class:toolbar", " "), button("⌂ Home", "/menu"),
                       ("class:toolbar", " "), button("? Help", "/help"), ("class:toolbar", " ")]
         model = self.providers.current_model()
+        effort = self.runner.current_effort()
         if width >= 100:
-            left = f" {self.providers.current.label} · {model} "
-            keys = " Enter send · Alt+Enter newline · F6 details · F10 home "
+            left = f" {self.providers.current.label} · {model} · effort {effort} "
+            keys = " Enter send · // effort · F6 details · F10 home "
         elif width >= 64:
-            left = f" {model.split('/')[-1][:22]} "
-            keys = " Enter send · F6 details "
+            left = f" {model.split('/')[-1][:22]} · {effort} "
+            keys = " Enter send · // effort "
         else:
             left, keys = "", ""
         n = running_count(self.db)
@@ -634,7 +667,6 @@ class CodeDroidApp:
         if not self.ui.interactive:
             return None
         from prompt_toolkit import PromptSession
-        from prompt_toolkit.completion import WordCompleter
         from prompt_toolkit.history import FileHistory
         from prompt_toolkit.key_binding import KeyBindings
         from prompt_toolkit.styles import Style
@@ -678,7 +710,7 @@ class CodeDroidApp:
 
         session = PromptSession(
             history=FileHistory(str(DATA_DIR / "prompt_history")),
-            completer=WordCompleter(list(SLASH_COMMANDS), ignore_case=True, sentence=True),
+            completer=_make_chat_completer(),
             complete_while_typing=True, key_bindings=kb, style=Style.from_dict(PT_STYLE), multiline=True,
             mouse_support=self.ui.mouse,
             prompt_continuation=lambda width, line_number, is_soft_wrap: [("class:hint", "┆ ".rjust(width))])
@@ -706,6 +738,7 @@ class CodeDroidApp:
 
     def _chat_loop(self, session_id: int) -> str:
         self.session_id = session_id
+        self.runner.effort = None            # every chat starts at the default from Settings
         lines = self._status_lines()
         lines.append(Text("Enter sends · pasted text stays together · / for commands · Ctrl+D leaves", style=DIM))
         name = self.project["name"] if self.project else "no project"
@@ -731,6 +764,9 @@ class CodeDroidApp:
             text = text.strip()
             if not text:
                 continue
+            if text.startswith("//") and "\n" not in text:        # `//` = effort list, `//high` = set it
+                self.cmd_effort(text[2:].strip())
+                continue
             if text.startswith("/") and "\n" not in text:
                 action = self.handle_command(text)
                 if action in ("menu", "home", "quit", "switch"):
@@ -749,6 +785,7 @@ class CodeDroidApp:
         handlers = {
             "/help": self.show_help, "/?": self.show_help,
             "/model": lambda: self.cmd_model(arg), "/provider": lambda: self.cmd_provider(arg),
+            "/effort": lambda: self.cmd_effort(arg),
             "/project": lambda: self.cmd_project(arg), "/search": lambda: self.cmd_search(arg),
             "/test": self.cmd_test, "/history": self.history_menu, "/settings": self.settings_menu,
             "/ps": self.cmd_ps, "/start": lambda: self.cmd_start(arg), "/stop": lambda: self.cmd_stop(arg),
@@ -835,6 +872,30 @@ class CodeDroidApp:
             self._notice(f"Model set to {arg} ({self.providers.current.label}).")
         else:
             self.select_model()
+
+    def cmd_effort(self, arg: str = ""):
+        """`//` (no argument) opens the list; `//high` / `/effort high` sets it; `default` goes back to Settings."""
+        default = normalize_effort(self.settings.get("agent.effort")) or "medium"
+        if arg.strip().lower() in ("default", "reset"):
+            self.runner.effort = None
+            self._notice(f"Effort reset to the default ({default}).")
+            return
+        if arg:
+            level = normalize_effort(arg)
+            if not level:
+                self.ui.warn(f"Unknown effort '{arg}'. Choose: {', '.join(EFFORT_LEVELS)}.")
+                return
+        else:
+            cur = self.runner.current_effort()
+            options = [(f"{'● ' if k == cur else '  '}{k}", v) for k, v in EFFORT_LEVELS.items()]
+            idx = self.ui.select("Effort for this chat", options, default=list(EFFORT_LEVELS).index(cur),
+                                 cancel_value=None, accent=WHITE)
+            if idx is None:
+                return
+            level = list(EFFORT_LEVELS)[idx]
+        self.runner.effort = level
+        self._notice(f"Effort set to {level} for this chat" + (" (the default)." if level == default else
+                                                                f". New chats start at {default}."))
 
     def cmd_provider(self, arg: str):
         if arg:

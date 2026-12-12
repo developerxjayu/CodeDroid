@@ -653,3 +653,86 @@ def test_help_is_split_into_collapsible_sections(make_app):
     assert "Moving around" in titles and len(blocks) >= 4
     assert blocks[0].open and not any(b.open for b in blocks[1:])
     assert all(b.body and b.meta.endswith("lines") for b in blocks)
+
+
+# ----------------------------------------------------------------- effort (// selector)
+def _completions(text):
+    from prompt_toolkit.completion import CompleteEvent
+    from prompt_toolkit.document import Document
+    comp = app_mod._make_chat_completer()
+    return list(comp.get_completions(Document(text, len(text)), CompleteEvent()))
+
+
+def test_double_slash_lists_the_effort_levels_and_single_slash_lists_commands():
+    got = _completions("//")
+    assert [c.text for c in got] == ["//low", "//medium", "//high", "//max"]
+    assert all(c.display_meta_text for c in got) and all(c.start_position == -2 for c in got)
+    assert [c.text for c in _completions("//hi")] == ["//high"]
+    assert _completions("//zzz") == []
+    slash = _completions("/")
+    assert {c.text for c in slash} == set(SLASH_COMMANDS) and "/effort" in {c.text for c in slash}
+    assert [c.text for c in _completions("/mo")] == ["/model"]
+    assert _completions("hello") == [] and _completions("/model\nmore") == []
+
+
+def test_effort_default_comes_from_settings_and_session_override_wins(chat):
+    app, ui = chat()
+    app._chat_depth = 1                                        # notices print inline inside a chat
+    assert app.runner.current_effort() == "medium"
+    app.settings.set("agent.effort", "high")
+    assert app.runner.current_effort() == "high" and app.runner.build_config().effort == "high"
+    app.cmd_effort("low")
+    assert app.runner.current_effort() == "low" and "Effort set to low" in ui.text()
+    assert app.settings.get("agent.effort") == "high"          # `//` changes this chat only
+    app.cmd_effort("default")
+    assert app.runner.current_effort() == "high"
+    app.cmd_effort("ma")                                       # unique prefix ("m" alone is ambiguous)
+    assert app.runner.current_effort() == "max"
+    app.cmd_effort("bogus")
+    assert "Unknown effort" in ui.text() and app.runner.current_effort() == "max"
+
+
+def test_bare_double_slash_opens_the_selector(chat):
+    app, ui = chat(answers=[2])                                # index 2 = high
+    app.cmd_effort("")
+    assert ui.log == ["Effort for this chat"] and app.runner.effort == "high"
+    app, ui = chat(answers=["CANCEL"])
+    app.cmd_effort("")
+    assert app.runner.effort is None
+
+
+def test_double_slash_in_the_chat_loop_sets_effort_and_is_not_sent_to_the_agent(make_app, tmp_path):
+    app, ui = make_app([CHAT, 0, EXIT, True], replies=[])
+    lines = iter(["//high", "/menu"])
+    app._read_input = lambda session: next(lines)
+    run_menu(app)
+    assert "Effort set to high" in ui.text()
+    assert not app.test_provs[0].requests if hasattr(app.test_provs[0], "requests") else True
+
+
+def test_effort_levels_change_the_prompt_and_low_skips_planning(chat):
+    from core.orchestrator import EFFORT_PROMPTS
+    app, _ = chat()
+    app.settings.set("agent.planning", "on")
+    assert app.runner.build_config().planning is True
+    app.cmd_effort("low")
+    assert app.runner.build_config().planning is False          # no separate planning round trip
+    assert EFFORT_PROMPTS["medium"] == ""                       # default prompt is unchanged
+    assert all(EFFORT_PROMPTS[k] for k in ("low", "high", "max"))
+
+
+def test_effort_setting_is_in_settings_and_new_chats_reset_it(chat):
+    app, ui = chat()
+    assert any(r[0] == "agent.effort" and r[3] == ["low", "medium", "high", "max"] for r in app_mod.SETTING_ROWS)
+    app.runner.effort = "max"
+    app.session_id = None
+    lines = iter(["/menu"])
+    app._read_input = lambda session: next(lines)
+    app.chat_loop(app.db.create_session(app.project["id"], "nvidia", "m"))
+    assert app.runner.effort is None                            # every chat starts at the default
+
+
+def test_toolbar_shows_the_effort(make_app):
+    app, ui = make_app()
+    app.cmd_effort("high")
+    assert "high" in "".join(f[1] for f in app._toolbar())

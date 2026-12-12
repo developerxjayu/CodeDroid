@@ -21,6 +21,24 @@ PROJECTS_DIR = Path(os.environ.get("CODEDROID_PROJECTS", Path.home() / "codedroi
 
 KEY_NAMES = ("NVIDIA_API_KEY", "GEMINI_API_KEY", "TAVILY_API_KEY")
 
+# How much care the agent puts into a task. Chosen per chat with `//` (default: Settings → Default effort).
+EFFORT_LEVELS = {
+    "low": "quick and direct: no planning step, minimal exploration, short replies",
+    "medium": "balanced (default)",
+    "high": "inspect first, handle edge cases, verify by running it",
+    "max": "exhaustive: investigate, verify everything, review its own changes",
+}
+DEFAULT_EFFORT = "medium"
+
+
+def normalize_effort(value: str | None) -> str | None:
+    """'high' / 'HIGH' / 'h' (unique prefix) -> 'high'; anything else -> None."""
+    v = (value or "").strip().lower()
+    if v in EFFORT_LEVELS:
+        return v
+    hits = [k for k in EFFORT_LEVELS if v and k.startswith(v)]
+    return hits[0] if len(hits) == 1 else None
+
 DEFAULT_SETTINGS = {
     "provider": "nvidia",
     "model.nvidia": "meta/llama-3.1-70b-instruct",
@@ -29,6 +47,7 @@ DEFAULT_SETTINGS = {
     "agent.max_tokens": "8192",        # max tokens the model may write per reply
     "agent.max_retries": "3",
     "agent.planning": "on",
+    "agent.effort": DEFAULT_EFFORT,    # low | medium | high | max
     "agent.command_timeout": "120",
     "agent.auto_approve": "off",       # off | edits | all (destructive always asks)
     "search.fallback": "duckduckgo",   # duckduckgo | none
