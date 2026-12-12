@@ -104,6 +104,10 @@ and are shown in *Projects → (project) → Settings → Background processes*.
 - **Steps are unlimited by default** (`0`). Set any whole number in *Settings → Max steps per task*. *Max reply tokens*
   (default 8192) prevents long files being cut off mid tool call; if a reply is truncated the agent is told to split the work
   (`append_file`) and retries.
+- **Retries** (*Settings → Retries after failures*, default 3, applied immediately) cover API calls as well as tool
+  and format failures: network errors, 429s, 5xx, error events and streams that drop or end early are retried with
+  backoff. A reply that fails midway restarts from scratch and the partial text is discarded. Auth errors and bad
+  requests are never retried.
 - **Multi-line paste** stays one message: line breaks inside a paste do not submit. Typed Enter sends; `Alt+Enter`
   or `Ctrl+J` inserts a newline.
 - **Greetings and simple questions** ("hi") get a plain answer, no plan or tools.

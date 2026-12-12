@@ -107,6 +107,12 @@ class AgentRunner:
             self._stream.__exit__(None, None, None)
             self._stream = None
 
+    def _open_stream(self):
+        self._close_stream()
+        self._stream = StreamView(self.ui.console, enabled=self.settings.is_on("ui.stream"),
+                                  show_reasoning=self.settings.is_on("ui.show_reasoning"))
+        self._stream.__enter__()
+
     def on_event(self, kind: str, p: dict):
         c = self.ui.console
         if kind == "status":
@@ -116,10 +122,12 @@ class AgentRunner:
                 self._block("Plan", [f"{i}. {t}" for i, t in enumerate(p["tasks"], 1)],
                             count_meta(len(p["tasks"]), "step"), kind="plan")
         elif kind == "step":
-            self._close_stream()
-            self._stream = StreamView(c, enabled=self.settings.is_on("ui.stream"),
-                                      show_reasoning=self.settings.is_on("ui.show_reasoning"))
-            self._stream.__enter__()
+            self._open_stream()
+        elif kind == "retry":
+            err = " ".join(str(p.get("error", "")).split())
+            err = err if len(err) <= 120 else err[:119] + "…"
+            c.print(Text(f"[!] {err} — retry {p['attempt']}/{p['max']} in {p['delay']:.0f}s", style=f"bold {YELLOW}"))
+            self._open_stream()     # fresh view: whatever the failed attempt streamed is discarded
         elif kind == "token":
             if self._stream:
                 self._stream.feed(p["text"])

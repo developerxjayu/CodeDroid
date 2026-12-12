@@ -167,8 +167,14 @@ class Agent:
             reasoning_parts.append(t)
             self.emit("reasoning", {"text": t})
 
+        def on_retry(attempt: int, total: int, delay: float, err: Exception):
+            # The provider is about to restart the request: drop what the failed attempt streamed.
+            reasoning_parts.clear()
+            self.emit("retry", {"attempt": attempt, "max": total, "delay": delay, "error": str(err)})
+
         text = self.provider.chat(messages, self.model, stream=self.config.stream, on_token=on_token,
-                                  on_reasoning=on_reasoning, max_tokens=self.config.max_tokens or None)
+                                  on_reasoning=on_reasoning, max_tokens=self.config.max_tokens or None,
+                                  on_retry=on_retry)
         inline, content = split_think(text)
         reasoning = "\n".join(p for p in ("".join(reasoning_parts).strip(), inline) if p)
         self.emit("assistant_done", {"text": content, "reasoning": reasoning})

@@ -5,7 +5,7 @@ import json
 import re
 from typing import Iterator
 
-from .base import Message, Provider, ProviderError, Reasoning
+from .base import Message, Provider, ProviderError, RateLimitError, Reasoning, TransientError
 
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
@@ -87,11 +87,22 @@ class GeminiProvider(Provider):
         return p
 
     @staticmethod
+    def _raise_api_error(err) -> None:
+        """Raise the right typed error for an `error` object (sent inside a 200 stream or body)."""
+        msg = f"Gemini error: {err.get('message') if isinstance(err, dict) else err}"
+        code = err.get("code") if isinstance(err, dict) else None
+        status = str(err.get("status") or "") if isinstance(err, dict) else ""
+        if code == 429 or status == "RESOURCE_EXHAUSTED":
+            raise RateLimitError(msg)
+        if (isinstance(code, int) and code >= 500) or status in ("UNAVAILABLE", "INTERNAL", "DEADLINE_EXCEEDED"):
+            raise TransientError(msg)
+        raise ProviderError(msg)
+
+    @staticmethod
     def _extract_parts(obj: dict) -> list[tuple[bool, str]]:
         """[(is_thought, text)] for one response object."""
         if "error" in obj:
-            err = obj["error"]
-            raise ProviderError(f"Gemini error: {err.get('message') if isinstance(err, dict) else err}")
+            GeminiProvider._raise_api_error(obj["error"])
         cands = obj.get("candidates") or []
         if not cands:
             fb = obj.get("promptFeedback", {})
@@ -104,8 +115,7 @@ class GeminiProvider(Provider):
     @staticmethod
     def _extract_text(obj: dict) -> str:
         if "error" in obj:
-            err = obj["error"]
-            raise ProviderError(f"Gemini error: {err.get('message') if isinstance(err, dict) else err}")
+            GeminiProvider._raise_api_error(obj["error"])
         cands = obj.get("candidates") or []
         if not cands:
             fb = obj.get("promptFeedback", {})
@@ -130,6 +140,7 @@ class GeminiProvider(Provider):
         resp = self.http.post(url, headers=self._headers(), params={"alt": "sse"},
                               json=self._payload(messages, temperature, max_tokens, model),
                               timeout=self.timeout, stream=True)
+        finished = False
         try:
             self.check_response(resp)
             for raw in resp.iter_lines(decode_unicode=True):
@@ -144,5 +155,11 @@ class GeminiProvider(Provider):
                     continue
                 for is_thought, text in self._extract_parts(obj):
                     yield Reasoning(text) if is_thought else text
+                cands = obj.get("candidates") or []
+                if cands and cands[0].get("finishReason"):
+                    finished = True
+            if not finished:
+                # Clean close without a finishReason: the reply was cut short (connection dropped).
+                raise TransientError("The stream ended before the model finished (connection dropped?)")
         finally:
             resp.close()

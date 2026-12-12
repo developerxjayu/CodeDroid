@@ -122,6 +122,25 @@ def test_retry_limit_aborts_repeated_failures(env):
     assert r.status == "aborted" and r.steps <= 4 and r.failures >= 3
 
 
+def test_provider_retry_is_forwarded_as_event_and_discards_stale_reasoning(env):
+    agent, prov = env.make(["Hello! How can I help?"])
+    original = prov.chat
+
+    def flaky(*a, on_reasoning=None, on_retry=None, **kw):
+        on_reasoning("stale thought")                       # streamed by the attempt that then failed
+        on_retry(1, 3, 2.0, ProviderError("Network error: boom"))
+        on_reasoning("fresh thought")
+        return original(*a, on_reasoning=on_reasoning, on_retry=on_retry, **kw)
+
+    prov.chat = flaky
+    r = agent.run("hi")
+    assert r.status == "finished"
+    assert [p for k, p in env.events if k == "retry"] == [
+        {"attempt": 1, "max": 3, "delay": 2.0, "error": "Network error: boom"}]
+    done = [p for k, p in env.events if k == "assistant_done"][-1]
+    assert done["reasoning"] == "fresh thought"
+
+
 def test_step_limit(env):
     agent, _ = env.make([PLAN] + [tool_block("list_dir")] * 10, max_steps=3)
     r = agent.run("implement a loop and run it")

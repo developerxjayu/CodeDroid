@@ -38,9 +38,12 @@ class ProviderManager:
                 override = os.environ.get(f"{name.upper()}_BASE_URL", "").strip()
                 if override:  # self-hosted NIM, proxies, or test servers
                     kwargs["base_url"] = override
-                self._cache[name] = cls(get_key(cls.key_env),
-                                        max_retries=self.settings.get_int("agent.max_retries", 3), **kwargs)
-        return self._cache[name]
+                self._cache[name] = cls(get_key(cls.key_env), **kwargs)
+        prov = self._cache[name]
+        # Providers are cached for the whole app session, so read the setting on every access:
+        # otherwise "Retries after failures" only took effect after a restart.
+        prov.max_retries = max(0, self.settings.get_int("agent.max_retries", 3))
+        return prov
 
     def refresh(self) -> None:
         """Drop cached providers (e.g. after keys change)."""

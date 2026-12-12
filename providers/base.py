@@ -1,6 +1,7 @@
 """Provider abstraction, error types and shared retry/backoff logic."""
 from __future__ import annotations
 
+import socket
 import time
 from abc import ABC, abstractmethod
 from typing import Callable, Iterator
@@ -8,6 +9,18 @@ from typing import Callable, Iterator
 import requests
 
 Message = dict  # {"role": "system"|"user"|"assistant", "content": str}
+
+# Called before each retry sleep: (attempt_number, max_retries, delay_seconds, error).
+RetryHook = Callable[[int, int, float, Exception], None]
+
+# Request-construction problems: retrying the identical request can never succeed.
+_PERMANENT_HTTP_ERRORS = (requests.exceptions.InvalidURL, requests.exceptions.InvalidSchema,
+                          requests.exceptions.MissingSchema, requests.exceptions.InvalidHeader,
+                          requests.exceptions.URLRequired)
+
+# Everything the network stack can raise mid-request or mid-stream
+# (ChunkedEncodingError, ReadTimeout, SSLError, resets, ...). Worth retrying.
+_NETWORK_ERRORS = (requests.RequestException, ConnectionError, TimeoutError, socket.timeout)
 
 
 class Reasoning(str):
@@ -26,6 +39,11 @@ class RateLimitError(ProviderError):
     def __init__(self, msg: str, retry_after: float | None = None):
         super().__init__(msg)
         self.retry_after = retry_after
+
+
+class TransientError(ProviderError):
+    """Server-side or mid-stream failure that is worth retrying (5xx, error event in the stream,
+    a stream that ended before the model finished)."""
 
 
 class Provider(ABC):
@@ -70,23 +88,27 @@ class Provider(ABC):
     def chat(self, messages: list[Message], model: str, stream: bool = True,
              on_token: Callable[[str], None] | None = None,
              temperature: float = 0.2, max_tokens: int | None = None,
-             on_reasoning: Callable[[str], None] | None = None) -> str:
+             on_reasoning: Callable[[str], None] | None = None,
+             on_retry: RetryHook | None = None) -> str:
         """Send a chat request, retrying transient errors. Returns the answer text only.
 
         Reasoning chunks (if the model/provider streams them) go to `on_reasoning` and are
         never part of the returned text.
+
+        A failure *after* output has started (dropped connection, error event, stream that ends
+        early) restarts the whole request: partial text is discarded, never returned. `on_retry`
+        is called before every restart so a caller that displayed streamed tokens can reset them.
         """
         self.require_key()
+        retries = max(0, int(self.max_retries))
         last: Exception | None = None
-        for attempt in range(self.max_retries + 1):
-            emitted = False
+        for attempt in range(retries + 1):
             try:
                 if stream:
                     parts: list[str] = []
                     for chunk in self._stream_request(messages, model, temperature, max_tokens):
                         if not chunk:
                             continue
-                        emitted = True
                         if isinstance(chunk, Reasoning):
                             if on_reasoning:
                                 on_reasoning(str(chunk))
@@ -101,27 +123,28 @@ class Provider(ABC):
                 return text
             except AuthError:
                 raise
+            except _PERMANENT_HTTP_ERRORS as e:
+                raise ProviderError(f"Invalid request configuration: {e}") from e
             except RateLimitError as e:
                 last = e
-                if emitted or attempt >= self.max_retries:
-                    break
-                self._sleep(min(e.retry_after if e.retry_after else 2 ** (attempt + 1), 30))
-            except (requests.Timeout, requests.ConnectionError) as e:
-                last = ProviderError(f"Network error: {e.__class__.__name__}: {e}")
-                if emitted or attempt >= self.max_retries:
-                    break
-                self._sleep(min(2 ** attempt, 15))
-            except ProviderError as e:
+                delay = min(e.retry_after if e.retry_after else 2 ** (attempt + 1), 30)
+            except TransientError as e:
                 last = e
-                # Server-side (5xx) errors are flagged retryable by the message prefix.
-                if emitted or attempt >= self.max_retries or not str(e).startswith("[retry]"):
-                    break
-                self._sleep(min(2 ** attempt, 15))
+                delay = min(2 ** attempt, 15)
+            except ProviderError:
+                raise  # permanent (bad request, blocked prompt, ...): retrying cannot help
+            except _NETWORK_ERRORS as e:
+                last = ProviderError(f"Network error: {e.__class__.__name__}: {e}")
+                delay = min(2 ** attempt, 15)
+            if attempt >= retries:
+                break
+            if on_retry:
+                on_retry(attempt + 1, retries, delay, last)
+            self._sleep(delay)
         if isinstance(last, RateLimitError):
             raise last
-        if isinstance(last, ProviderError):
-            raise ProviderError(str(last).removeprefix("[retry]").strip())
-        raise ProviderError(str(last))
+        note = f" (gave up after {retries} retr{'y' if retries == 1 else 'ies'})" if retries else ""
+        raise ProviderError(f"{last}{note}") from last
 
     # ------------------------------------------------------------ helpers
     @staticmethod
@@ -146,6 +169,6 @@ class Provider(ABC):
             except ValueError:
                 ra_f = None
             raise RateLimitError(f"Rate limited (429): {detail}", ra_f)
-        if code >= 500:
-            raise ProviderError(f"[retry]Server error ({code}): {detail}")
+        if code >= 500 or code in (408, 425):
+            raise TransientError(f"Server error ({code}): {detail}")
         raise ProviderError(f"API error ({code}): {detail}")

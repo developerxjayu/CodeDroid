@@ -93,15 +93,72 @@ def test_network_error_retry_and_failure():
         nv(s2).chat(MSGS, "m")
 
 
-def test_midstream_failure_is_not_retried_after_output():
-    class Broken(FakeResp):
-        def iter_lines(self, decode_unicode=True):
-            yield sse("partial")[0]
-            raise requests.ConnectionError("dropped")
-    s = FakeSession([Broken(), FakeResp(lines=sse("dup"))])
-    with pytest.raises(ProviderError):
+class Broken(FakeResp):
+    """Streams one chunk, then the connection dies with `exc`."""
+
+    def __init__(self, exc=None, **kw):
+        super().__init__(**kw)
+        self.exc = exc or requests.ConnectionError("dropped")
+
+    def iter_lines(self, decode_unicode=True):
+        yield sse("partial", done=False)[0]
+        raise self.exc
+
+
+def test_midstream_failure_is_retried_and_partial_output_discarded():
+    s = FakeSession([Broken(), FakeResp(lines=sse("full ", "answer"))])
+    retries = []
+    out = nv(s).chat(MSGS, "m", on_retry=lambda *a: retries.append(a))
+    assert out == "full answer"                      # nothing from the failed attempt leaks in
+    assert len(s.calls) == 2
+    assert len(retries) == 1 and retries[0][:2] == (1, 3) and isinstance(retries[0][3], ProviderError)
+
+
+def test_chunked_encoding_error_midstream_is_retried():
+    # requests raises this (NOT a ConnectionError subclass) when the server cuts a chunked stream.
+    s = FakeSession([Broken(requests.exceptions.ChunkedEncodingError("IncompleteRead")),
+                     FakeResp(lines=sse("ok"))])
+    assert nv(s).chat(MSGS, "m") == "ok" and len(s.calls) == 2
+
+
+def test_stream_that_ends_without_finish_marker_is_retried():
+    s = FakeSession([FakeResp(lines=sse("cut off", done=False)), FakeResp(lines=sse("complete"))])
+    assert nv(s).chat(MSGS, "m") == "complete" and len(s.calls) == 2
+    s2 = FakeSession([FakeResp(lines=sse("cut off", done=False))] * 4)
+    with pytest.raises(ProviderError, match="ended before the model finished"):
+        nv(s2).chat(MSGS, "m")
+    assert len(s2.calls) == 4
+
+
+def test_finish_reason_alone_counts_as_finished():
+    line = "data: " + json.dumps({"choices": [{"delta": {"content": "hi"}, "finish_reason": "stop"}]})
+    s = FakeSession([FakeResp(lines=[line])])
+    assert nv(s).chat(MSGS, "m") == "hi" and len(s.calls) == 1
+
+
+def test_error_event_inside_stream_is_retried():
+    err = "data: " + json.dumps({"error": {"message": "engine overloaded"}})
+    s = FakeSession([FakeResp(lines=[err]), FakeResp(lines=sse("fine"))])
+    assert nv(s).chat(MSGS, "m") == "fine" and len(s.calls) == 2
+
+
+def test_max_retries_is_honoured_exactly():
+    for n in (0, 1, 5):
+        s = FakeSession([FakeResp(503, body={"detail": "down"})] * (n + 1))
+        with pytest.raises(ProviderError):
+            nv(s, max_retries=n).chat(MSGS, "m")
+        assert len(s.calls) == n + 1
+
+
+def test_permanent_errors_are_not_retried():
+    s = FakeSession([FakeResp(400, body={"detail": "bad request"})])
+    with pytest.raises(ProviderError, match="400"):
         nv(s).chat(MSGS, "m")
-    assert len(s.calls) == 1  # would duplicate output if retried
+    assert len(s.calls) == 1
+    s = FakeSession([requests.exceptions.MissingSchema("no scheme")])
+    with pytest.raises(ProviderError, match="Invalid request"):
+        nv(s).chat(MSGS, "m")
+    assert len(s.calls) == 1
 
 
 def test_missing_key_raises_auth_error_without_http():
@@ -112,10 +169,13 @@ def test_missing_key_raises_auth_error_without_http():
 
 
 # ----------------------------------------------------------------- Gemini
-def gsse(*chunks):
+def gsse(*chunks, finish=True):
     out = []
-    for c in chunks:
-        out += ["data: " + json.dumps({"candidates": [{"content": {"parts": [{"text": c}]}}]}), ""]
+    for i, c in enumerate(chunks):
+        cand = {"content": {"parts": [{"text": c}]}}
+        if finish and i == len(chunks) - 1:
+            cand["finishReason"] = "STOP"           # the real API always ends a stream with this
+        out += ["data: " + json.dumps({"candidates": [cand]}), ""]
     return out
 
 
@@ -146,6 +206,19 @@ def test_gemini_model_listing_paginates_and_filters():
     ])
     assert gm(s).list_models() == ["g-a", "g-b"]
     assert s.calls[1]["params"]["pageToken"] == "t2"
+
+
+def test_gemini_midstream_failures_are_retried():
+    unavailable = "data: " + json.dumps({"error": {"code": 503, "status": "UNAVAILABLE", "message": "overloaded"}})
+    s = FakeSession([FakeResp(lines=[unavailable]),                       # error event inside a 200 stream
+                     FakeResp(lines=gsse("cut", finish=False)),           # stream closed early
+                     FakeResp(lines=gsse("done"))])
+    assert gm(s).chat(MSGS, "m") == "done" and len(s.calls) == 3
+    quota = "data: " + json.dumps({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "quota"}})
+    s = FakeSession([FakeResp(lines=[quota])] * 4)
+    with pytest.raises(RateLimitError, match="quota"):
+        gm(s).chat(MSGS, "m")
+    assert len(s.calls) == 4
 
 
 def test_gemini_message_conversion_alternates_roles():
@@ -192,6 +265,28 @@ def test_manager_selection_models_and_fallback(db):
         mgr.set_provider("nope")
     with pytest.raises(ProviderError):
         mgr.set_model("  ")
+
+
+def test_changing_retries_setting_applies_to_the_cached_provider(db, monkeypatch):
+    """Regression: the provider is cached for the whole session, so editing
+    Settings -> 'Retries after failures' used to leave its retry loop at the old value."""
+    monkeypatch.setenv("NVIDIA_API_KEY", "k")
+    settings = Settings(db)
+    mgr = ProviderManager(settings)
+    prov = mgr.get("nvidia")
+    assert prov.max_retries == 3                       # default
+    settings.set("agent.max_retries", "5")
+    assert mgr.get("nvidia") is prov and prov.max_retries == 5
+    prov._sleep = lambda s: None
+    prov.http = FakeSession([FakeResp(503, body={"detail": "down"})] * 6)
+    with pytest.raises(ProviderError):
+        prov.chat(MSGS, "m")
+    assert len(prov.http.calls) == 6                   # 1 try + 5 retries
+    settings.set("agent.max_retries", "0")
+    prov.http = FakeSession([FakeResp(503, body={"detail": "down"})])
+    with pytest.raises(ProviderError):
+        mgr.get("nvidia").chat(MSGS, "m")
+    assert len(prov.http.calls) == 1
 
 
 def test_base_url_override_from_env(db, monkeypatch):

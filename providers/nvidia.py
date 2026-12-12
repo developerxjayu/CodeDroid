@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from typing import Iterator
 
-from .base import Message, Provider, ProviderError, Reasoning
+from .base import Message, Provider, ProviderError, Reasoning, TransientError
 
 NVIDIA_BASE = "https://integrate.api.nvidia.com/v1"
 
@@ -61,6 +61,7 @@ class NvidiaProvider(Provider):
         resp = self.http.post(f"{self.base_url}/chat/completions", headers=self._headers(),
                               json=self._payload(messages, model, temperature, max_tokens, True),
                               timeout=self.timeout, stream=True)
+        finished = False
         try:
             self.check_response(resp)
             for raw in resp.iter_lines(decode_unicode=True):
@@ -71,6 +72,7 @@ class NvidiaProvider(Provider):
                     continue
                 data = line[5:].strip()
                 if data == "[DONE]":
+                    finished = True
                     break
                 try:
                     obj = json.loads(data)
@@ -78,7 +80,7 @@ class NvidiaProvider(Provider):
                     continue
                 if isinstance(obj, dict) and "error" in obj:
                     err = obj["error"]
-                    raise ProviderError(f"Stream error: {err.get('message') if isinstance(err, dict) else err}")
+                    raise TransientError(f"Stream error: {err.get('message') if isinstance(err, dict) else err}")
                 for choice in obj.get("choices", []):
                     delta = choice.get("delta") or {}
                     think = delta.get("reasoning_content") or delta.get("reasoning")
@@ -87,5 +89,11 @@ class NvidiaProvider(Provider):
                     text = delta.get("content")
                     if text:
                         yield text
+                    if choice.get("finish_reason"):
+                        finished = True
+            if not finished:
+                # The connection closed cleanly but the model never signalled it was done:
+                # the reply is cut short, so treat it like any other dropped connection.
+                raise TransientError("The stream ended before the model finished (connection dropped?)")
         finally:
             resp.close()

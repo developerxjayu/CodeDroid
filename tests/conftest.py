@@ -100,7 +100,8 @@ class ScriptedProvider:
     def list_models(self):
         return ["fake-model", "fake-2", "other/model-3"]
 
-    def chat(self, messages, model, stream=True, on_token=None, temperature=0.2, max_tokens=None, on_reasoning=None):
+    def chat(self, messages, model, stream=True, on_token=None, temperature=0.2, max_tokens=None, on_reasoning=None,
+             on_retry=None):
         self.requests.append(messages)
         if not self.replies:
             return "No more scripted replies."
