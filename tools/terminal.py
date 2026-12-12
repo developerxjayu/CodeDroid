@@ -6,6 +6,7 @@ import re
 import signal
 import subprocess
 import threading
+import time
 
 from .base import Tool, ToolContext, ToolError, truncate
 
@@ -27,8 +28,20 @@ def is_destructive(cmd: str) -> bool:
     return any(rx.search(cmd) for rx in _DESTRUCTIVE)
 
 
-def run_process(cmd: str, cwd, timeout: int, on_output=None, env: dict | None = None) -> tuple[int, str, bool]:
-    """Run a shell command. Returns (exit_code, combined_output, timed_out)."""
+def _kill_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        proc.kill()
+
+
+def run_process(cmd: str, cwd, timeout: int, on_output=None, env: dict | None = None,
+                cancelled=None) -> tuple[int, str, bool]:
+    """Run a shell command. Returns (exit_code, combined_output, timed_out).
+
+    If `cancelled()` turns true the process group is killed and KeyboardInterrupt is raised, so a cancelled
+    agent run does not sit waiting for a long command.
+    """
     full_env = os.environ.copy()
     full_env.update(env or {})
     # Never leak provider keys into child processes the agent launches.
@@ -53,15 +66,22 @@ def run_process(cmd: str, cwd, timeout: int, on_output=None, env: dict | None = 
     t = threading.Thread(target=reader, daemon=True)
     t.start()
     timed_out = False
-    try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
+    deadline = time.monotonic() + timeout
+    while True:
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            proc.kill()
-        proc.wait()
+            proc.wait(timeout=0.2)
+            break
+        except subprocess.TimeoutExpired:
+            if cancelled is not None and cancelled():
+                _kill_group(proc)
+                proc.wait()
+                t.join(timeout=1)
+                raise KeyboardInterrupt
+            if time.monotonic() >= deadline:
+                timed_out = True
+                _kill_group(proc)
+                proc.wait()
+                break
     t.join(timeout=3)
     return proc.returncode if proc.returncode is not None else -1, "".join(chunks), timed_out
 
@@ -78,7 +98,7 @@ def run_command(ctx: ToolContext, a: dict) -> str:
         allowed = ctx.ask("command", f"Run command: {cmd}", "")
     if not allowed:
         raise ToolError("User declined to run the command.")
-    code, out, timed_out = run_process(cmd, ctx.root, timeout, ctx.on_output)
+    code, out, timed_out = run_process(cmd, ctx.root, timeout, ctx.on_output, cancelled=ctx.cancelled)
     out = truncate(out.strip("\n"))
     if timed_out:
         raise ToolError(f"Command timed out after {timeout}s and was killed.\n$ {cmd}\n{out}")

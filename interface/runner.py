@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import json
 import textwrap
+import time
+import threading
 from pathlib import Path
 
-from rich.padding import Padding
 from rich.live import Live
 from rich.text import Text
 
@@ -15,9 +16,10 @@ from core.orchestrator import Agent, AgentConfig, RunResult
 from providers.base import ProviderError
 from tools.base import ToolContext, default_registry
 
-from .animations import StreamView
 from .blocks import Block, count_meta
+from .live import LiveRun
 from .theme import DIM, EDGE, GREEN, GREY, RED, WHITE, YELLOW
+from .turn import Turn, brief, print_static
 from .ui import UI
 
 MAX_LIVE_LINES = 30
@@ -27,24 +29,12 @@ QUIET_TOOLS = {"write_file", "append_file", "edit_file", "make_dir", "move_path"
                "web_search", "web_fetch", "git_status", "git_log", "git_diff", "stop_process", "restart_process"}
 
 
-def brief(name: str, args: dict, limit: int = 70) -> str:
-    """Short human description of a tool call's target."""
-    for key in ("path", "command", "name", "query", "url", "src", "message"):
-        if key in args and args[key]:
-            v = str(args[key]).replace("\n", " ")
-            if key == "command":
-                v = "$ " + v
-            if name == "write_file" and "content" in args:
-                v += f"  ({len(str(args['content']).splitlines())} lines)"
-            return v if len(v) <= limit else v[: limit - 1] + "…"
-    if args:
-        v = json.dumps(args)[:limit]
-        return v
-    return ""
-
-
 class AgentRunner:
-    """Runs the agent for one user request and renders what it does."""
+    """Runs the agent for one user request and renders what it does.
+
+    In a terminal the agent runs in a worker thread while `LiveRun` draws the turn's boxes (tap to open);
+    without a terminal (pipes, tests) it runs inline and each finished box is printed as it completes.
+    """
 
     def __init__(self, ui: UI, db, settings, providers, registry=None):
         self.ui = ui
@@ -54,16 +44,21 @@ class AgentRunner:
         self.registry = registry or default_registry()
         self.session_auto_edits = False
         self.effort: str | None = None          # per-chat override from `//`; None = Settings default
-        self._stream: StreamView | None = None
+        self._run: LiveRun | None = None        # the live view of the run in progress, if any
         self._live_lines = 0
-        self._last_prose = ""
         self._pending: dict | None = None
-        self._live: Live | None = None
+        self._live = None                       # transient Rich tail for commands run outside a live run
         self._tail: list[str] = []
 
     # ---- approvals ---------------------------------------------------------
     def _approve(self, kind: str, summary: str, detail: str) -> bool:
-        self._close_stream()
+        run = self._run
+        if run is not None and threading.current_thread() is not threading.main_thread():
+            # the agent runs in a worker thread: the dialog must be shown by the main thread
+            return run.ask(lambda: self._approve_now(kind, summary, detail))
+        return self._approve_now(kind, summary, detail)
+
+    def _approve_now(self, kind: str, summary: str, detail: str) -> bool:
         choice = self.ui.approve(kind, summary, detail, allow_session=(kind == "edit"))
         if choice == "session":
             self.session_auto_edits = True
@@ -84,7 +79,10 @@ class AgentRunner:
             project_id=project["id"], log_dir=DATA_DIR / "logs" / project["name"])
 
     def _on_cmd_output(self, line: str):
-        """Command output streams into a small transient tail; the full text ends up in a collapsible block."""
+        """Command output: into the running tool's box during a run, else a small transient tail."""
+        if self._run is not None:
+            self._run.on_output(line)
+            return
         self._live_lines += 1
         self._tail = (self._tail + [line.rstrip("\n")[:160]])[-5:]
         c = self.ui.console
@@ -101,64 +99,6 @@ class AgentRunner:
             self._live = None
         self._tail = []
 
-    # ---- event rendering ---------------------------------------------------
-    def _close_stream(self):
-        self._end_live()
-        if self._stream:
-            self._stream.__exit__(None, None, None)
-            self._stream = None
-
-    def _open_stream(self):
-        self._close_stream()
-        self._stream = StreamView(self.ui.console, enabled=self.settings.is_on("ui.stream"),
-                                  show_reasoning=self.settings.is_on("ui.show_reasoning"))
-        self._stream.__enter__()
-
-    def on_event(self, kind: str, p: dict):
-        c = self.ui.console
-        if kind == "status":
-            c.print(Text(f"[◈] {p['text']}", style=f"bold {GREY}"))
-        elif kind == "plan":
-            if len(p["tasks"]) >= 2:
-                self._block("Plan", [f"{i}. {t}" for i, t in enumerate(p["tasks"], 1)],
-                            count_meta(len(p["tasks"]), "step"), kind="plan")
-        elif kind == "step":
-            self._open_stream()
-        elif kind == "retry":
-            err = " ".join(str(p.get("error", "")).split())
-            err = err if len(err) <= 120 else err[:119] + "…"
-            c.print(Text(f"[!] {err} — retry {p['attempt']}/{p['max']} in {p['delay']:.0f}s", style=f"bold {YELLOW}"))
-            self._open_stream()     # fresh view: whatever the failed attempt streamed is discarded
-        elif kind == "token":
-            if self._stream:
-                self._stream.feed(p["text"])
-        elif kind == "reasoning":
-            if self._stream:
-                self._stream.feed_reasoning(p["text"])
-        elif kind == "assistant_done":
-            self._close_stream()
-            self._show_reasoning(p.get("reasoning", ""))
-            prose = strip_tool_blocks(p["text"])
-            self._last_prose = prose
-            if prose:
-                self._say(prose)
-        elif kind == "tool_call":
-            self._live_lines = 0
-            self._pending = p
-        elif kind == "tool_result":
-            self._render_result(p)
-        elif kind == "warning":
-            self._close_stream()
-            c.print(Text(f"[!] {p['text']}", style=f"bold {YELLOW}"))
-        elif kind == "error":
-            self._close_stream()
-            self.ui.error(p["text"])
-
-    def _say(self, prose: str):
-        """Assistant text, terminal style: a marker line, then plain markdown (no bubble)."""
-        self.ui.console.print(Text("◆ codedroid", style=f"bold {GREY}"))
-        self.ui.console.print(Padding(self._md(prose), (0, 0, 0, 2)))
-
     def _flush_call(self, mark: str, style: str = DIM, note: str = ""):
         """Print the pending tool call as one line: [mark] name  target  — note."""
         p, self._pending = self._pending, None
@@ -173,18 +113,6 @@ class AgentRunner:
         """Hand a collapsible block to the UI (shown above the next prompt, or printed when there is none)."""
         self.ui.add_block(Block(title, body, meta, mark, kind,
                                 open=self.settings.get("ui.blocks") == "expanded"))
-
-    def _show_reasoning(self, reasoning: str):
-        if not reasoning or not self.settings.is_on("ui.show_reasoning"):
-            return
-        lines = [l for l in reasoning.splitlines() if l.strip()]
-        if lines:
-            self._block("Thinking", lines, count_meta(len(lines)), kind="thinking")
-
-    @staticmethod
-    def _md(text: str):
-        from rich.markdown import Markdown
-        return Markdown(text, code_theme="monokai") if len(text) < 3000 else Text(text)
 
     def _render_result(self, p: dict):
         """Quiet tools collapse to one `[✓] tool target` line; bulky output becomes a collapsible block."""
@@ -235,44 +163,73 @@ class AgentRunner:
         if not provider.configured:
             self.ui.error(f"{provider.key_env} is not set.\nAdd it in Settings → API keys (or your .env), then try again.")
             return None
+        turn = Turn(request)
         agent = Agent(db=self.db, provider=provider, model=model, registry=self.registry,
                       ctx=self.make_ctx(project), session_id=session_id, project_id=project["id"],
-                      config=self.build_config(), on_event=self.on_event)
-        self._last_prose = ""
+                      config=self.build_config())
+        self.ui.last_turn = turn
+        if self.ui.interactive and self.ui.console.is_terminal:
+            return self._run_live(agent, turn, request)
+        return self._run_inline(agent, turn, request)
+
+    @staticmethod
+    def _execute(agent: Agent, request: str) -> RunResult:
         try:
-            result = agent.run(request)
+            return agent.run(request)
         except KeyboardInterrupt:
-            self._close_stream()
-            self.ui.console.print(Text("[!] cancelled", style=f"bold {YELLOW}"))
             return RunResult("cancelled", "Cancelled by user.")
+
+    def _run_live(self, agent: Agent, turn: Turn, request: str) -> RunResult:
+        live = LiveRun(self.ui, turn)
+        agent.emit = live.on_event
+        live.cancel_cb = agent.cancel.set
+
+        def work() -> RunResult:
+            result = self._execute(agent, request)
+            with live.lock:
+                turn.finish(result.status, result.summary, result.shown)
+            return result
+
+        self._run = live
+        try:
+            result = live.run(work)
+        except BaseException:
+            agent.cancel.set()
+            raise
         finally:
-            self._close_stream()
-        self._report(result)
+            self._run = None
+        if result is None:                                  # the user stopped waiting for the worker
+            agent.cancel.set()
+            result = RunResult("cancelled", "Cancelled by user.")
+        self._leave_turn(turn)
         return result
 
-    def _report(self, r: RunResult):
-        c = self.ui.console
-        self._flush_call("·")
-        stats = f"{r.steps} step{'s' if r.steps != 1 else ''} · {r.tool_calls} tool call{'s' if r.tool_calls != 1 else ''}"
-        if r.failures:
-            stats += f" · {r.failures} failed"
-        if r.tasks_total > 1:
-            stats += f" · {r.tasks_done}/{r.tasks_total} tasks"
-        if r.status == "finished":
-            if r.chat:                                   # small talk / plain question: just the reply
-                if not r.shown and r.summary:
-                    self._say(r.summary)
-                c.print()
-                return
-            if r.shown:                                  # the final answer is already on screen
-                c.print(Text(f"[✓] done · {stats}", style=f"bold {GREEN}"))
-            else:
-                self._say(r.summary)
-                c.print(Text(f"[✓] done · {stats}", style=f"bold {GREEN}"))
-            c.print()
-            return
-        color, label = {"max_steps": (YELLOW, "paused"), "aborted": (RED, "stopped"), "error": (RED, "failed"),
-                        "cancelled": (YELLOW, "cancelled")}.get(r.status, (WHITE, r.status))
-        c.print(Text(f"[{'!' if color == YELLOW else '✗'}] {label} · {stats}", style=f"bold {color}"))
-        c.print(Padding(Text(r.summary, style=GREY), (0, 0, 0, 2)))
-        c.print()
+    def _leave_turn(self, turn: Turn) -> None:
+        """Keep the unprinted boxes tappable above the next prompt, or print them when there is no prompt."""
+        if self.ui.defer_blocks:
+            self.ui.pending_turn = turn
+        else:
+            print_static(self.ui.console, turn.boxes[turn.committed:], time.monotonic(), start=turn.committed,
+                         first_title=turn.committed == 0, expand=True)
+            turn.committed = len(turn.boxes)
+        self.ui.dirty = True
+
+    def _run_inline(self, agent: Agent, turn: Turn, request: str) -> RunResult:
+        """No terminal to draw on: run here and print each box (fully expanded) as soon as it is finished."""
+        def emit(kind: str, payload: dict) -> None:
+            turn.apply(kind, payload)
+            self._print_closed(turn)
+
+        agent.emit = emit
+        result = self._execute(agent, request)
+        turn.finish(result.status, result.summary, result.shown)
+        self._print_closed(turn)
+        self.ui.dirty = True
+        return result
+
+    def _print_closed(self, turn: Turn) -> None:
+        while turn.committed < len(turn.boxes) and turn.boxes[turn.committed].closed:
+            i = turn.committed
+            print_static(self.ui.console, [turn.boxes[i]], time.monotonic(), start=i, first_title=(i == 0),
+                         expand=True)
+            turn.committed += 1

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import platform
 import re
 from collections import deque
@@ -183,6 +184,12 @@ class Agent:
         self.executor = Executor(registry, ctx)
         self.task_ids: list[int] = []
         self.step = 0
+        self.cancel = threading.Event()          # set from another thread to stop the run at the next safe point
+        ctx.cancelled = self.cancel.is_set
+
+    def _check_cancel(self) -> None:
+        if self.cancel.is_set():
+            raise KeyboardInterrupt
 
     # ------------------------------------------------------------ prompt
     def _system(self) -> str:
@@ -209,9 +216,11 @@ class Agent:
         reasoning_parts: list[str] = []
 
         def on_token(t: str):
+            self._check_cancel()
             self.emit("token", {"text": t})
 
         def on_reasoning(t: str):
+            self._check_cancel()
             reasoning_parts.append(t)
             self.emit("reasoning", {"text": t})
 
@@ -293,6 +302,7 @@ class Agent:
         self.step = 0
 
         while True:
+            self._check_cancel()
             self.step += 1
             step = self.step
             if cfg.max_steps and step > cfg.max_steps:
@@ -397,6 +407,7 @@ class Agent:
                         ok = False
                     results_text.append("task_done: OK" if ok else "task_done: invalid index")
                     continue
+                self._check_cancel()
                 self.emit("tool_call", {"name": call.name, "args": call.args})
                 result = self.executor.run(call)
                 tool_count += 1

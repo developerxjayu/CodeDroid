@@ -22,6 +22,13 @@ GREEN = "#7fd99a"
 RED = "#ff6b6b"
 YELLOW = "#e6c34a"
 
+# Chat boxes: dark blue around what you type, sky blue around what the agent says.
+USER_BG = "#0d2a55"
+USER_BORDER = "#3b7ae0"
+USER_TEXT = "#ffffff"
+AGENT_BORDER = "#7cc8f2"
+AGENT_TEXT = "#ffffff"
+
 RICH_THEME = Theme({
     "cd.cyan": f"bold {WHITE}",
     "cd.blue": f"bold {EDGE}",

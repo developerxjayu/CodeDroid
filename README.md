@@ -47,18 +47,24 @@ or tap a button; Esc = back). Every other menu is a grid of square buttons, thre
 **Navigation:** every list has a touch button row, `← Back` (and `⌂ Home` inside a section); text prompts have `✗ Cancel`;
 the chat toolbar has `← Back · ⌂ Home · ? Help`. Keyboard: Esc / ← / Backspace. *Settings → Touch buttons* turns them off.
 
-**Details blocks:** thinking, the plan and command output are collapsible blocks above the prompt:
+**Chat boxes:** your message sits in a dark-blue box, each stretch of agent work in a sky-blue one:
 
 ```
-▼ Thinking                               2 lines
-  │ I should create hi.py
-  │ then run it
-▶ ✓ run_command  $ python hi.py          exit 0 · 2 lines
+▶ Working... • 4 steps • 2 tool calls ● 1m 12sec        (live)
+▼ Worked • 4 steps • 2 tool calls ● 1m 12sec
+  ▶ Thought ▪ 3 sec
+  ▶ used tool web_search ▪ 2 sec
+  ▶ used tool write_file ▪ 1 sec
+  I have finished the README. Next I will do the tests.
 ```
-Tap a header (or press `F6` for all) to open/close. `/expand` prints the last run's details in full; Help is a collapsible list too.
+The agent's message closes its box (`Working...` → `Worked`); further work opens the next box. Tap a header
+(or use ↑/↓ + Enter, `a` / `F6` for all) to open or close it. Boxes of the latest run stay tappable above the prompt;
+older ones are in the scrollback, and `/expand` reprints the last run fully open. **Ctrl+C** cancels the run
+(a second press detaches).
 
-Chats and sessions print below the boxes like a terminal: `❯` for you, `◆ codedroid` for replies, one collapsed
-`[✓] tool  target` line per tool call.
+**Effort:** type `//` for the effort list (low / medium / high / max), `//high` to set it, `/effort` also works.
+*Settings → Default effort* sets the default. Effort steers the agent through its instructions and planning
+(low skips the planning step); it does not send provider-specific reasoning parameters.
 
 In a session just describe the task. CodeDroid plans subtasks, inspects the project, writes/edits files, runs
 commands and tests, reads errors, fixes and retries, then reports. **Ctrl+C** cancels a run.

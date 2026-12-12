@@ -27,6 +27,7 @@ from .animations import boot_sequence, thinking
 from .runner import AgentRunner
 from .theme import DIM, EDGE, GREEN, GREY, PT_STYLE, RED, WHITE, YELLOW
 from .blocks import Block, block_lines, blocks_pt, toggle_all
+from .turn import Box, layout, print_static, print_user_box, to_pt
 from .ui import GoHome, UI, justify
 
 HOME_MENU = [("Chat", "quick conversations"), ("Projects", "workspaces, sessions, files"),
@@ -606,6 +607,32 @@ class CodeDroidApp:
         lines, _ = block_lines(blocks, width, title=hint)
         return blocks_pt(lines, click if self.ui.mouse else None)
 
+    def _turn_fragments(self):
+        """The last run's boxes, drawn in their own window above the input (tap a ▶ header to open it)."""
+        from prompt_toolkit.application import get_app
+        from prompt_toolkit.mouse_events import MouseEventType
+        turn = self.ui.pending_turn
+        if turn is None:
+            return []
+        try:
+            width = get_app().output.get_size().columns
+        except Exception:
+            width = self.ui.width
+
+        def click(target):
+            def handler(ev):
+                if ev.event_type == MouseEventType.MOUSE_UP:
+                    turn.toggle(target)
+                    get_app().invalidate()
+                    return None
+                return NotImplemented
+            return handler
+
+        lay = layout(turn.boxes[turn.committed:], max(width - 1, 24), time.monotonic(), start=turn.committed,
+                     first_title=turn.committed == 0)
+        hint = "tap a ▶ to open it, ▼ to close · F6 all" if self.ui.mouse else "F6 opens / closes all"
+        return to_pt(lay.lines, click if self.ui.mouse else None) + [("", "\n"), ("class:hint", " " + hint)]
+
     def _toolbar(self):
         from prompt_toolkit.application import get_app
         from prompt_toolkit.mouse_events import MouseEventType
@@ -659,9 +686,18 @@ class CodeDroidApp:
             return ""
         except EOFError:
             return None
-        finally:                                  # the blocks are frozen in the scrollback now
-            if self.ui.pending_blocks:
-                self.ui.last_blocks, self.ui.pending_blocks = self.ui.pending_blocks, []
+
+    def _freeze_pending(self):
+        """A message was accepted: print what sat above the prompt into the scrollback as it was left."""
+        turn, self.ui.pending_turn = self.ui.pending_turn, None
+        if turn is not None:
+            print_static(self.ui.console, turn.boxes[turn.committed:], time.monotonic(), start=turn.committed,
+                         first_title=turn.committed == 0)
+            turn.committed = len(turn.boxes)
+        if self.ui.pending_blocks:
+            if self.ui.interactive:               # the prompt erased its window: draw the blocks where they were
+                self.ui.print_blocks_collapsed(self.ui.pending_blocks)
+            self.ui.last_blocks, self.ui.pending_blocks = self.ui.pending_blocks, []
 
     def _make_prompt_session(self):
         if not self.ui.interactive:
@@ -685,6 +721,8 @@ class CodeDroidApp:
 
         @kb.add("f6")
         def _(e):
+            if self.ui.pending_turn is not None:
+                self.ui.pending_turn.toggle_all()
             toggle_all(self.ui.pending_blocks)
             e.app.invalidate()
 
@@ -712,7 +750,7 @@ class CodeDroidApp:
             history=FileHistory(str(DATA_DIR / "prompt_history")),
             completer=_make_chat_completer(),
             complete_while_typing=True, key_bindings=kb, style=Style.from_dict(PT_STYLE), multiline=True,
-            mouse_support=self.ui.mouse,
+            mouse_support=self.ui.mouse, erase_when_done=True,
             prompt_continuation=lambda width, line_number, is_soft_wrap: [("class:hint", "┆ ".rjust(width))])
 
         def on_insert(_buf):
@@ -725,7 +763,9 @@ class CodeDroidApp:
         from prompt_toolkit.layout.controls import FormattedTextControl
         blocks_win = ConditionalContainer(Window(FormattedTextControl(self._blocks_fragments), dont_extend_height=True),
                                           filter=Condition(lambda: bool(self.ui.pending_blocks)))
-        session.app.layout = Layout(HSplit([blocks_win, session.layout.container]),
+        turn_win = ConditionalContainer(Window(FormattedTextControl(self._turn_fragments), dont_extend_height=True),
+                                        filter=Condition(lambda: self.ui.pending_turn is not None))
+        session.app.layout = Layout(HSplit([turn_win, blocks_win, session.layout.container]),
                                     focused_element=session.default_buffer)
         return session
 
@@ -755,6 +795,7 @@ class CodeDroidApp:
         finally:
             self.ui.defer_blocks = False
             self.ui.pending_blocks = []
+            self.ui.pending_turn = None
 
     def _chat_input_loop(self, session, session_id: int) -> str:
         while True:
@@ -764,10 +805,13 @@ class CodeDroidApp:
             text = text.strip()
             if not text:
                 continue
-            if text.startswith("//") and "\n" not in text:        # `//` = effort list, `//high` = set it
-                self.cmd_effort(text[2:].strip())
-                continue
+            self._freeze_pending()
             if text.startswith("/") and "\n" not in text:
+                if session is not None:                    # the prompt erased the line: keep a trace of the command
+                    self.ui.console.print(Text("❯ " + text, style=DIM))
+                if text.startswith("//"):                  # `//` = effort list, `//high` = set it
+                    self.cmd_effort(text[2:].strip())
+                    continue
                 action = self.handle_command(text)
                 if action in ("menu", "home", "quit", "switch"):
                     return action
@@ -775,6 +819,7 @@ class CodeDroidApp:
             if not self.project:
                 self.ui.error("No project is open. Use /project to open or create one.")
                 continue
+            print_user_box(self.ui.console, text)
             self.runner.run(text, self.project, session_id)
 
     # ================================================================ slash commands
@@ -808,10 +853,15 @@ class CodeDroidApp:
         return None
 
     def cmd_expand(self):
-        if not self.ui.last_blocks:
+        turn = self.ui.last_turn
+        if turn is None and not self.ui.last_blocks:
             self.ui.info("No details from the last run.")
             return
-        self.ui.print_blocks(self.ui.last_blocks)
+        if turn is not None and turn.boxes:
+            print_static(self.ui.console, turn.boxes, time.monotonic(), expand=True)
+        if self.ui.last_blocks:
+            self.ui.print_blocks(self.ui.last_blocks)
+        self.ui.dirty = True
 
     @staticmethod
     def _help_blocks() -> list[Block]:

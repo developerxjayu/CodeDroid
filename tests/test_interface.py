@@ -240,7 +240,7 @@ def test_chat_new_chat_runs_agent_end_to_end(make_app, db, tmp_path):
     run_menu(app)
     out = ui.text()
     assert (tmp_path / "projects" / "scratch" / "hi.py").read_text() == "print('hi')\n"
-    assert "write_file" in out and "Created and ran hi.py" in out and "[✓] done" in out
+    assert "write_file" in out and "Created and ran hi.py" in out
     s = db.list_sessions()[0]
     assert s["title"] == "make hi.py" and s["n_messages"] >= 4
 
@@ -617,8 +617,8 @@ def test_command_output_becomes_a_collapsible_block_not_a_wall_of_text(make_app,
     app._read_input = lambda session: next(lines)
     run_menu(app)
     out = ui.text()
-    assert "▼ ✓ run_command" in out and "  │ " in out          # no prompt -> printed expanded
-    assert "[✓] done" in out
+    assert "run_command" in out and "│ a" in out and "[exit code 0]" in out   # no prompt -> printed expanded
+    assert "Worked" in out and "ran it" in out
 
 
 def test_blocks_wait_above_the_prompt_and_tapping_toggles_them(make_app):

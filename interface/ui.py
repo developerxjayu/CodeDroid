@@ -278,6 +278,8 @@ class UI:
         self.defer_blocks = False   # True while a chat prompt can show blocks (else they print inline)
         self.pending_blocks: list[Block] = []   # blocks produced by the last run, shown above the next prompt
         self.last_blocks: list[Block] = []      # the previous run's blocks, for /expand
+        self.pending_turn = None                # the last run's Turn: its unprinted boxes sit above the next prompt
+        self.last_turn = None                   # the most recent Turn, for /expand
         self._flash: list[tuple[str, str]] = []
 
     @property
@@ -795,6 +797,11 @@ class UI:
             lines, _ = block_lines([b], self.width)
             self.dirty = True
             self.console.print(blocks_rich(lines))
+
+    def print_blocks_collapsed(self, blocks: list[Block]) -> None:
+        """Print blocks as they currently are (closed ones stay closed): freezing a prompt's blocks window."""
+        lines, _ = block_lines(blocks, self.width)
+        self.console.print(blocks_rich(lines))
 
     def print_blocks(self, blocks: list[Block]) -> None:
         """Print blocks fully expanded (the /expand command and non-interactive mode)."""

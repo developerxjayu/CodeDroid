@@ -48,6 +48,7 @@ class ToolContext:
     search_fallback: str = "duckduckgo"
     http: object | None = None              # requests-like session for web tools
     on_output: Callable[[str], None] | None = None  # live command output
+    cancelled: Callable[[], bool] | None = None     # True once the user cancelled the run (stops long commands)
     project_id: int | None = None           # for background-process bookkeeping
     log_dir: Path | None = None             # where background-process logs live
 
