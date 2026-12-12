@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
 import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
+
+from .security import REDACTED, Redactor
 
 MAX_OUTPUT = 12000  # characters of tool output handed back to the model
 
@@ -19,6 +22,7 @@ class ToolError(Exception):
 class ToolResult:
     ok: bool
     output: str
+    meta: dict | None = None        # facts for the agent (e.g. which lines of which file were read)
 
     def render(self) -> str:
         return ("OK\n" if self.ok else "ERROR\n") + self.output
@@ -51,6 +55,14 @@ class ToolContext:
     cancelled: Callable[[], bool] | None = None     # True once the user cancelled the run (stops long commands)
     project_id: int | None = None           # for background-process bookkeeping
     log_dir: Path | None = None             # where background-process logs live
+    last_meta: dict | None = None           # set by a tool to describe its result
+    in_context: Callable[[dict], bool] | None = None   # "is this file section still visible to the model?"
+    _redactor: Redactor | None = None
+
+    def redact(self, text: str) -> str:
+        if self._redactor is None:
+            self._redactor = Redactor(self.root)
+        return self._redactor(text)
 
     def resolve(self, path: str) -> Path:
         """Resolve a path inside the project root; refuse escapes."""
@@ -71,7 +83,7 @@ class ToolContext:
 
     def needs_approval(self, kind: str) -> bool:
         """destructive/command actions always ask unless auto_approve=all and kind != destructive."""
-        if kind == "destructive":
+        if kind in ("destructive", "secret"):
             return True
         if self.auto_approve == "all":
             return False
@@ -120,6 +132,31 @@ class Tool:
         args = ", ".join(f"{k} ({v})" for k, v in self.params.items()) or "no arguments"
         return f"- {self.name}: {self.description} Args: {args}"
 
+    def schema(self) -> dict:
+        """JSON Schema of the arguments, derived from the short 'type, optional' descriptions."""
+        props, required = {}, []
+        for name, spec in self.params.items():
+            low = spec.lower()
+            if low.startswith("int"):
+                kind = "integer"
+            elif low.startswith("bool"):
+                kind = "boolean"
+            elif low.startswith("seconds"):
+                kind = "number"
+            elif low.startswith("array"):
+                kind = "array"
+            else:
+                kind = "string"
+            props[name] = {"type": kind, "description": spec}
+            if kind == "array":
+                props[name]["items"] = {"type": "object"}
+            if "optional" not in low and "default" not in low:
+                required.append(name)
+        return {"type": "object", "properties": props, "required": required}
+
+    def spec(self) -> dict:
+        return {"name": self.name, "description": self.description, "parameters": self.schema()}
+
 
 class ToolRegistry:
     def __init__(self):
@@ -134,6 +171,36 @@ class ToolRegistry:
     def names(self) -> list[str]:
         return sorted(self._tools)
 
+    def specs(self) -> list[dict]:
+        return [t.spec() for _, t in sorted(self._tools.items())]
+
+    @staticmethod
+    def validate(tool: Tool, args: dict) -> dict:
+        """Check required arguments and coerce the types models commonly get wrong ("5", "false")."""
+        schema = tool.schema()
+        out = dict(args)
+        for name in schema["required"]:
+            if out.get(name) is None:
+                raise ToolError(f"Missing required argument: '{name}'")
+        for name, prop in schema["properties"].items():
+            value = out.get(name)
+            if value is None:
+                out.pop(name, None)
+                continue
+            kind = prop["type"]
+            try:
+                if kind == "integer":
+                    out[name] = int(value)
+                elif kind == "number":
+                    out[name] = float(value)
+                elif kind == "boolean" and not isinstance(value, bool):
+                    if str(value).strip().lower() not in ("true", "false", "1", "0", "yes", "no"):
+                        raise ValueError
+                    out[name] = str(value).strip().lower() in ("true", "1", "yes")
+            except (TypeError, ValueError):
+                raise ToolError(f"Argument '{name}' must be {kind}, got {value!r}") from None
+        return out
+
     def describe(self) -> str:
         return "\n".join(t.doc() for _, t in sorted(self._tools.items()))
 
@@ -143,15 +210,20 @@ class ToolRegistry:
             return ToolResult(False, f"Unknown tool '{name}'. Available: {', '.join(self.names())}")
         if not isinstance(args, dict):
             return ToolResult(False, "Tool arguments must be a JSON object.")
+        ctx.last_meta = None
         try:
+            args = self.validate(tool, args)
+            if any(REDACTED in v for v in args.values() if isinstance(v, str)):
+                raise ToolError(f"Refused: the arguments contain the {REDACTED} placeholder. That is a masked "
+                                "secret, not real content; writing it would destroy the original value.")
             out = tool.func(ctx, args)
-            return ToolResult(True, truncate(out if isinstance(out, str) else str(out)))
+            return ToolResult(True, truncate(ctx.redact(out if isinstance(out, str) else str(out))), ctx.last_meta)
         except ToolError as e:
-            return ToolResult(False, str(e))
+            return ToolResult(False, truncate(ctx.redact(str(e))))
         except KeyError as e:
             return ToolResult(False, f"Missing required argument: {e}")
         except Exception as e:  # tools must never crash the agent loop
-            return ToolResult(False, f"{e.__class__.__name__}: {e}")
+            return ToolResult(False, ctx.redact(f"{e.__class__.__name__}: {e}"))
 
 
 def default_registry() -> ToolRegistry:

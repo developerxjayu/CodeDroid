@@ -42,13 +42,16 @@ def normalize_effort(value: str | None) -> str | None:
 DEFAULT_SETTINGS = {
     "provider": "nvidia",
     "model.nvidia": "meta/llama-3.1-70b-instruct",
-    "model.gemini": "gemini-2.0-flash",
+    "model.gemini": "gemini-3.8-flash",
     "agent.max_steps": "0",            # 0 = unlimited
     "agent.max_tokens": "8192",        # max tokens the model may write per reply
     "agent.max_retries": "3",
     "agent.planning": "on",
     "agent.effort": DEFAULT_EFFORT,    # low | medium | high | max
     "agent.command_timeout": "120",
+    "agent.tool_mode": "auto",         # auto | native | text
+    "agent.context_tokens": "0",       # 0 = automatic (by model, at most 48k of history)
+    "agent.max_minutes": "0",          # 0 = no time limit
     "agent.auto_approve": "off",       # off | edits | all (destructive always asks)
     "search.fallback": "duckduckgo",   # duckduckgo | none
     "ui.animations": "on",

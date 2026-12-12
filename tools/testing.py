@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from .base import Tool, ToolContext, ToolError, truncate
-from .terminal import run_process
+from .terminal import is_destructive, run_process
 
 
 def detect_test_command(root: Path) -> str | None:
@@ -53,9 +53,10 @@ def run_tests(ctx: ToolContext, a: dict) -> str:
     if first not in ("python", "python3", sys.executable) and not shutil.which(first):
         raise ToolError(f"Test runner '{first}' is not installed. Install it first (Termux: pkg install ...).")
     timeout = min(int(a.get("timeout", max(ctx.command_timeout, 180))), 900)
-    if a.get("command") and not ctx.ask("command", f"Run tests: {cmd}", ""):
+    kind = "destructive" if is_destructive(cmd) else "command"
+    if a.get("command") and not ctx.ask(kind, f"Run tests: {cmd}", ""):
         raise ToolError("User declined.")
-    code, out, timed_out = run_process(cmd, ctx.root, timeout, ctx.on_output)
+    code, out, timed_out = run_process(cmd, ctx.root, timeout, ctx.on_output, cancelled=ctx.cancelled)
     out = truncate(out.strip("\n"))
     if timed_out:
         raise ToolError(f"Tests timed out after {timeout}s.\n$ {cmd}\n{out}")

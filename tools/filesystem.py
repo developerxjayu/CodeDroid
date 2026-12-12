@@ -2,34 +2,82 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import os
 import re
 import shutil
+from pathlib import Path
 
 from .base import Tool, ToolContext, ToolError, make_diff
+from .security import is_env_file, is_secret_file, mask_env_text
 
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "target", "build", "dist", ".idea"}
-MAX_READ = 200_000
+MAX_FILE = 5_000_000        # larger files are not loaded into memory (Termux)
+PAGE_CHARS = 10_000         # one read_file reply; kept below the tool-output limit so nothing is cut silently
+
+
+def _read_bytes(full) -> bytes:
+    if full.stat().st_size > MAX_FILE:
+        raise ToolError(f"{full.name} is larger than {MAX_FILE // 1_000_000} MB; inspect it with run_command "
+                        "(grep, head, sed -n).")
+    data = full.read_bytes()
+    if b"\x00" in data[:8192]:
+        raise ToolError(f"{full.name} looks like a binary file.")
+    return data
 
 
 def _read_text(full) -> str:
-    data = full.read_bytes()
-    if b"\x00" in data[:4096]:
-        raise ToolError(f"{full.name} looks like a binary file.")
-    return data[:MAX_READ].decode("utf-8", errors="replace")
+    """For display and diffs only: undecodable bytes are replaced."""
+    return _read_bytes(full).decode("utf-8", errors="replace")
+
+
+def _read_exact(full) -> str:
+    """For anything that writes the file back: never alter bytes we were not asked to change."""
+    try:
+        return _read_bytes(full).decode("utf-8")
+    except UnicodeDecodeError:
+        raise ToolError(f"{full.name} is not UTF-8 text; editing it would corrupt it.") from None
+
+
+def file_digest(full) -> str:
+    h = hashlib.sha256()
+    with open(full, "rb") as fh:
+        for block in iter(lambda: fh.read(65536), b""):
+            h.update(block)
+    return h.hexdigest()[:16]
 
 
 def read_file(ctx: ToolContext, a: dict) -> str:
     full = ctx.resolve(a["path"])
     if not full.is_file():
         raise ToolError(f"File not found: {a['path']}")
+    name = ctx.rel(full)
+    if is_secret_file(full) and not ctx.ask("secret", f"Send the credential file {name} to the AI provider?", ""):
+        raise ToolError(f"{name} holds credentials and the user declined to share it.")
     text = _read_text(full)
+    if is_env_file(full):
+        text = mask_env_text(text)
     lines = text.splitlines()
-    start = max(int(a.get("start_line", 1)), 1)
-    end = int(a.get("end_line", len(lines)) or len(lines))
-    chunk = lines[start - 1:end]
-    body = "\n".join(f"{i:>5}| {l}" for i, l in enumerate(chunk, start))
-    return f"{ctx.rel(full)} ({len(lines)} lines)\n{body}"
+    start = max(int(a.get("start_line") or 1), 1)
+    end = min(int(a.get("end_line") or len(lines)), len(lines))
+    digest = file_digest(full)
+    body, size, last = [], 0, start - 1
+    for i in range(start, end + 1):
+        row = f"{i:>5}| {lines[i - 1]}"
+        if len(row) > 2000:
+            row = row[:2000] + " ...[long line cut]"
+        if body and size + len(row) > PAGE_CHARS:
+            break
+        body.append(row)
+        size += len(row) + 1
+        last = i
+    want = {"path": name, "sha": digest, "start": start, "end": last}
+    if body and ctx.in_context and ctx.in_context(want):
+        return (f"{name} is UNCHANGED since you read it: lines {start}-{last} are already above in this "
+                "conversation. Use that content and continue with the task. (Asking again will resend it.)")
+    ctx.last_meta = {"path": name, "sha": digest, "start": start, "end": last}
+    more = f"\n[showing lines {start}-{last} of {len(lines)}; continue with start_line={last + 1}]" if last < end else ""
+    return f"{name} ({len(lines)} lines)\n" + "\n".join(body) + more
 
 
 def write_file(ctx: ToolContext, a: dict) -> str:
@@ -41,7 +89,7 @@ def write_file(ctx: ToolContext, a: dict) -> str:
         raise ToolError(f"{a['path']} is a directory.")
     if full.exists():
         old = _read_text(full)
-        if old == content:
+        if full.read_bytes() == content.encode("utf-8"):
             return f"No changes: {ctx.rel(full)} already has this content."
         diff = make_diff(old, content, ctx.rel(full))
         if not ctx.ask("edit", f"Overwrite {ctx.rel(full)}", diff):
@@ -64,7 +112,7 @@ def append_file(ctx: ToolContext, a: dict) -> str:
     if full.is_dir():
         raise ToolError(f"{a['path']} is a directory.")
     full.parent.mkdir(parents=True, exist_ok=True)
-    existing = _read_text(full) if full.exists() else ""
+    existing = _read_exact(full) if full.exists() else ""
     sep = "" if (not existing or existing.endswith("\n") or content.startswith("\n")) else "\n"
     if existing and not ctx.ask("edit", f"Append {len(content.splitlines())} line(s) to {ctx.rel(full)}",
                                 make_diff(existing, existing + sep + content, ctx.rel(full))):
@@ -84,7 +132,9 @@ def edit_file(ctx: ToolContext, a: dict) -> str:
     old_s, new_s = a["old"], a["new"]
     if not old_s:
         raise ToolError("'old' must be non-empty text to replace.")
-    text = _read_text(full)
+    text = _read_exact(full)
+    if "\r\n" in text and "\r\n" not in old_s:        # models send LF; keep the file's CRLF endings
+        old_s, new_s = old_s.replace("\n", "\r\n"), new_s.replace("\n", "\r\n")
     count = text.count(old_s)
     if count == 0:
         raise ToolError("'old' text not found. Re-read the file and copy the exact text, including whitespace.")
@@ -96,7 +146,7 @@ def edit_file(ctx: ToolContext, a: dict) -> str:
     if not ctx.ask("edit", f"Edit {ctx.rel(full)}", diff):
         raise ToolError("User declined the file change.")
     bak = ctx.backup(full)
-    full.write_text(updated, encoding="utf-8")
+    full.write_bytes(updated.encode("utf-8"))
     return f"Edited {ctx.rel(full)} ({count if replace_all else 1} replacement(s)); backup: {bak.name if bak else 'none'}\n{diff}"
 
 
@@ -141,9 +191,10 @@ def delete_path(ctx: ToolContext, a: dict) -> str:
     if full.is_dir():
         # Back up directory contents as a zip-less copy so deletion is recoverable.
         ctx.backup_dir.mkdir(parents=True, exist_ok=True)
-        dest = ctx.backup_dir / f"deleted-{ctx.rel(full).replace('/', '__')}"
-        if dest.exists():
-            shutil.rmtree(dest, ignore_errors=True)
+        stem = f"deleted-{ctx.rel(full).replace('/', '__')}"
+        dest, n = ctx.backup_dir / stem, 1
+        while dest.exists():                       # never overwrite an earlier backup
+            dest, n = ctx.backup_dir / f"{stem}-{n}", n + 1
         shutil.copytree(full, dest, symlinks=True, ignore_dangling_symlinks=True)
         shutil.rmtree(full)
         return f"Deleted directory {ctx.rel(full)} (copy kept at {dest})"
@@ -180,6 +231,12 @@ def search_files(ctx: ToolContext, a: dict) -> str:
             if not fnmatch.fnmatch(fn, glob):
                 continue
             fp = os.path.join(dirpath, fn)
+            p = Path(fp)
+            if is_secret_file(p) or is_env_file(p):
+                continue
+            root = ctx.root.resolve()
+            if p.is_symlink() and root not in p.resolve().parents:   # never read through a link out of the project
+                continue
             try:
                 if os.path.getsize(fp) > 1_000_000:
                     continue

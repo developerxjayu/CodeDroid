@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import shlex
 import shutil
+from pathlib import Path
 
 from .base import Tool, ToolContext, ToolError
+from .security import is_env_file, is_secret_file
 from .terminal import run_process
 
 
@@ -45,13 +47,22 @@ def git_commit(ctx, a):
     if not ctx.ask("edit", f"git commit -m {msg!r} (stages all changes)", _git(ctx, "status --short")):
         raise ToolError("User declined the commit.")
     _git(ctx, "add -A")
-    return _git(ctx, f"-c user.name=CodeDroid -c user.email=codedroid@localhost commit -m {shlex.quote(msg)}")
+    staged = _git(ctx, "diff --cached --name-only --diff-filter=ACMR")
+    secret = [f for f in staged.splitlines() if is_env_file(Path(f)) or is_secret_file(Path(f))]
+    for f in secret:
+        _git(ctx, f"rm --cached -q -- {shlex.quote(f)}")
+    out = _git(ctx, f"-c user.name=CodeDroid -c user.email=codedroid@localhost commit -m {shlex.quote(msg)}")
+    if secret:
+        out += f"\nLeft out of the commit (credentials): {', '.join(secret)}. Add them to .gitignore."
+    return out
 
 
 def git_branch(ctx, a):
     name = a.get("name")
     if not name:
         return _git(ctx, "branch --list")
+    if str(name).startswith("-"):
+        raise ToolError("Branch names cannot start with '-'.")
     return _git(ctx, f"checkout -b {shlex.quote(name)}")
 
 

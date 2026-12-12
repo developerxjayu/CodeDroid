@@ -4,7 +4,14 @@ from __future__ import annotations
 import json
 from typing import Iterator
 
-from .base import Message, Provider, ProviderError, Reasoning, TransientError
+import re
+
+from .base import (Message, Provider, ProviderError, Reasoning, Reply, StreamEnd, ToolCallEvent, TransientError,
+                   make_call)
+
+# Families NVIDIA documents as tool-capable. Anything else uses the text protocol.
+_TOOL_MODELS = re.compile(r"llama-3\.[123]|llama-4|nemotron|mistral|mixtral|devstral|qwen2\.5|qwen3|gpt-oss|"
+                          r"deepseek-v3|kimi|glm", re.I)
 
 NVIDIA_BASE = "https://integrate.api.nvidia.com/v1"
 
@@ -41,27 +48,56 @@ class NvidiaProvider(Provider):
             raise ProviderError("Invalid JSON from model listing") from e
         return sorted({m["id"] for m in data if isinstance(m, dict) and m.get("id")})
 
+    def supports_tools(self, model: str) -> bool:
+        return bool(_TOOL_MODELS.search(model))
+
+    @staticmethod
+    def convert_messages(messages: list[Message]) -> list[dict]:
+        out = []
+        for m in messages:
+            if m.get("tool_calls"):
+                out.append({"role": "assistant", "content": m.get("content") or "", "tool_calls": [
+                    {"id": c["id"], "type": "function",
+                     "function": {"name": c["name"], "arguments": json.dumps(c.get("args") or {})}}
+                    for c in m["tool_calls"]]})
+            elif m["role"] == "tool":
+                out.append({"role": "tool", "tool_call_id": m["tool_call_id"], "name": m.get("name", ""),
+                            "content": m["content"]})
+            else:
+                out.append({"role": m["role"], "content": m["content"]})
+        return out
+
     def _payload(self, messages: list[Message], model: str, temperature: float,
-                 max_tokens: int | None, stream: bool) -> dict:
-        p = {"model": model, "messages": messages, "temperature": temperature, "stream": stream}
+                 max_tokens: int | None, stream: bool, tools: list | None = None) -> dict:
+        p = {"model": model, "messages": self.convert_messages(messages), "temperature": temperature,
+             "stream": stream}
         p["max_tokens"] = max_tokens or 4096
+        if tools:
+            p["tools"] = [{"type": "function", "function": t} for t in tools]
+            p["tool_choice"] = "auto"
         return p
 
-    def _complete_request(self, messages, model, temperature, max_tokens) -> str:
+    def _complete_request(self, messages, model, temperature, max_tokens, tools=None) -> str:
         resp = self.http.post(f"{self.base_url}/chat/completions", headers=self._headers(),
-                              json=self._payload(messages, model, temperature, max_tokens, False),
+                              json=self._payload(messages, model, temperature, max_tokens, False, tools),
                               timeout=self.timeout)
         self.check_response(resp)
         try:
-            return resp.json()["choices"][0]["message"].get("content") or ""
-        except (KeyError, IndexError, ValueError, TypeError) as e:
+            choice = resp.json()["choices"][0]
+            msg = choice["message"]
+            calls = [make_call(c.get("id"), c["function"]["name"], c["function"].get("arguments"))
+                     for c in msg.get("tool_calls") or []]
+            return Reply(msg.get("content") or "", calls, choice.get("finish_reason") or "")
+        except (KeyError, IndexError, ValueError, TypeError, AttributeError) as e:
             raise ProviderError(f"Unexpected response shape from NVIDIA: {e}") from e
 
-    def _stream_request(self, messages, model, temperature, max_tokens) -> Iterator[str]:
+    def _stream_request(self, messages, model, temperature, max_tokens, tools=None) -> Iterator[str]:
         resp = self.http.post(f"{self.base_url}/chat/completions", headers=self._headers(),
-                              json=self._payload(messages, model, temperature, max_tokens, True),
+                              json=self._payload(messages, model, temperature, max_tokens, True, tools),
                               timeout=self.timeout, stream=True)
         finished = False
+        reason = ""
+        pending: dict[int, dict] = {}       # tool calls arrive in fragments, keyed by index
         try:
             self.check_response(resp)
             resp.encoding = "utf-8"   # SSE is UTF-8; without a charset requests assumes Latin-1 ("Iâll")
@@ -90,11 +126,25 @@ class NvidiaProvider(Provider):
                     text = delta.get("content")
                     if text:
                         yield text
+                    for tc in delta.get("tool_calls") or []:
+                        idx = tc.get("index", len(pending))
+                        slot = pending.setdefault(idx, {"id": "", "name": "", "args": ""})
+                        fn = tc.get("function") or {}
+                        slot["id"] = tc.get("id") or slot["id"]
+                        slot["name"] = fn.get("name") or slot["name"]
+                        args = fn.get("arguments")
+                        slot["args"] += json.dumps(args) if isinstance(args, dict) else (args or "")
                     if choice.get("finish_reason"):
                         finished = True
+                        reason = choice["finish_reason"]
             if not finished:
                 # The connection closed cleanly but the model never signalled it was done:
                 # the reply is cut short, so treat it like any other dropped connection.
                 raise TransientError("The stream ended before the model finished (connection dropped?)")
+            # Only a complete stream may run tools, so a retried request can never execute one twice.
+            for _, slot in sorted(pending.items()):
+                if slot["name"]:
+                    yield ToolCallEvent(make_call(slot["id"], slot["name"], slot["args"]))
+            yield StreamEnd(reason)
         finally:
             resp.close()

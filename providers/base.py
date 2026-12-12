@@ -1,8 +1,11 @@
 """Provider abstraction, error types and shared retry/backoff logic."""
 from __future__ import annotations
 
+import json
+import re
 import socket
 import time
+import uuid
 from abc import ABC, abstractmethod
 from typing import Callable, Iterator
 
@@ -27,8 +30,64 @@ class Reasoning(str):
     """A streamed chunk of the model's reasoning ("thinking"), as opposed to its answer."""
 
 
+class Reply(str):
+    """The answer text, plus any native tool calls and why the model stopped.
+
+    Each call is {"id", "name", "args", "error", "signature"}; 'error' is set when the arguments
+    could not be decoded. A str subclass, so plain-text callers keep working.
+    """
+
+    tool_calls: list
+    finish_reason: str
+
+    def __new__(cls, text: str = "", tool_calls: list | None = None, finish_reason: str = ""):
+        obj = super().__new__(cls, text)
+        obj.tool_calls = tool_calls or []
+        obj.finish_reason = finish_reason
+        return obj
+
+
+class StreamEnd:
+    """Yielded by a stream to report the finish reason."""
+
+    def __init__(self, reason: str):
+        self.reason = reason
+
+
+class ToolCallEvent:
+    """A complete native tool call yielded by a stream."""
+
+    def __init__(self, call: dict):
+        self.call = call
+
+
+def make_call(call_id: str, name: str, raw_args, signature: str | None = None) -> dict:
+    args, error = {}, ""
+    if isinstance(raw_args, dict):
+        args = raw_args
+    elif raw_args not in (None, ""):
+        try:
+            decoded = json.loads(raw_args, strict=False)
+            if isinstance(decoded, dict):
+                args = decoded
+            else:
+                error = "arguments must be a JSON object"
+        except (TypeError, ValueError) as e:
+            error = f"arguments are not valid JSON ({e})"
+    return {"id": call_id or f"call_{uuid.uuid4().hex[:12]}", "name": name, "args": args, "error": error,
+            "signature": signature}
+
+
 class ProviderError(Exception):
     """Generic provider failure."""
+
+
+class ContextLengthError(ProviderError):
+    """The request did not fit the model's context window."""
+
+
+class ToolsUnsupportedError(ProviderError):
+    """This model or endpoint rejected native tool calling."""
 
 
 class AuthError(ProviderError):
@@ -54,6 +113,10 @@ class Provider(ABC):
     default_model = ""
     fallback_models: list[str] = []
 
+    def supports_tools(self, model: str) -> bool:
+        """Whether to *try* native tool calling with this model (a rejection still falls back to text)."""
+        return False
+
     def __init__(self, api_key: str | None, session: requests.Session | None = None,
                  timeout: float = 90, max_retries: int = 3, sleep: Callable[[float], None] = time.sleep):
         self.api_key = api_key
@@ -77,19 +140,19 @@ class Provider(ABC):
 
     @abstractmethod
     def _stream_request(self, messages: list[Message], model: str,
-                        temperature: float, max_tokens: int | None) -> Iterator[str]:
+                        temperature: float, max_tokens: int | None, tools: list | None = None) -> Iterator[str]:
         """Yield text chunks for a streaming request (raises ProviderError on failure)."""
 
     @abstractmethod
     def _complete_request(self, messages: list[Message], model: str,
-                          temperature: float, max_tokens: int | None) -> str:
+                          temperature: float, max_tokens: int | None, tools: list | None = None) -> str:
         """Return full text for a non-streaming request."""
 
     def chat(self, messages: list[Message], model: str, stream: bool = True,
              on_token: Callable[[str], None] | None = None,
              temperature: float = 0.2, max_tokens: int | None = None,
              on_reasoning: Callable[[str], None] | None = None,
-             on_retry: RetryHook | None = None) -> str:
+             on_retry: RetryHook | None = None, tools: list[dict] | None = None) -> str:
         """Send a chat request, retrying transient errors. Returns the answer text only.
 
         Reasoning chunks (if the model/provider streams them) go to `on_reasoning` and are
@@ -106,7 +169,15 @@ class Provider(ABC):
             try:
                 if stream:
                     parts: list[str] = []
-                    for chunk in self._stream_request(messages, model, temperature, max_tokens):
+                    calls: list[dict] = []
+                    reason = ""
+                    for chunk in self._stream_request(messages, model, temperature, max_tokens, tools):
+                        if isinstance(chunk, ToolCallEvent):
+                            calls.append(chunk.call)
+                            continue
+                        if isinstance(chunk, StreamEnd):
+                            reason = chunk.reason
+                            continue
                         if not chunk:
                             continue
                         if isinstance(chunk, Reasoning):
@@ -116,8 +187,8 @@ class Provider(ABC):
                         parts.append(chunk)
                         if on_token:
                             on_token(chunk)
-                    return "".join(parts)
-                text = self._complete_request(messages, model, temperature, max_tokens)
+                    return Reply("".join(parts), calls, reason)
+                text = self._complete_request(messages, model, temperature, max_tokens, tools)
                 if on_token and text:
                     on_token(text)
                 return text
@@ -127,7 +198,7 @@ class Provider(ABC):
                 raise ProviderError(f"Invalid request configuration: {e}") from e
             except RateLimitError as e:
                 last = e
-                delay = min(e.retry_after if e.retry_after else 2 ** (attempt + 1), 30)
+                delay = min(e.retry_after if e.retry_after else 2 ** (attempt + 1), 60)
             except TransientError as e:
                 last = e
                 delay = min(2 ** attempt, 15)
@@ -171,4 +242,13 @@ class Provider(ABC):
             raise RateLimitError(f"Rate limited (429): {detail}", ra_f)
         if code >= 500 or code in (408, 425):
             raise TransientError(f"Server error ({code}): {detail}")
+        low = detail.lower()
+        if code in (400, 413, 422) and re.search(r"context.{0,20}(length|window)|maximum context|too many tokens|"
+                                                 r"token count.*exceeds|input.*too long|reduce the length", low):
+            raise ContextLengthError(f"Request too long ({code}): {detail}")
+        if code in (400, 404, 422, 501) and re.search(r"\btools?\b|tool.?(choice|call|use)|function.?call|"
+                                                      r"function.?declaration", low):
+            raise ToolsUnsupportedError(f"Tool calling rejected ({code}): {detail}")
+        if code == 404:
+            detail += " (the model may be retired or unavailable to your key; pick another with /model)"
         raise ProviderError(f"API error ({code}): {detail}")

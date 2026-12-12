@@ -108,8 +108,24 @@ def parse_tool_calls(text: str) -> tuple[list[ToolCall], list[str]]:
     """
     calls: list[ToolCall] = []
     errors: list[str] = []
+    consumed = 0
     for m in FENCE_RE.finditer(text):
+        if m.start() < consumed:
+            continue
         body = m.group(1)
+        # A ``` line inside a JSON string (e.g. writing a README) must not end the block early:
+        # decode from the opening brace first and only then look for the closing fence.
+        brace = text.find("{", m.start())
+        if brace != -1 and not text[m.start():brace].split("\n", 1)[1].strip():
+            try:
+                obj, end = json.JSONDecoder(strict=False).raw_decode(text, brace)
+            except ValueError:
+                pass
+            else:
+                if end > m.end(1) and re.match(r"\s*```", text[end:]):
+                    calls.extend(_to_calls([obj], errors))
+                    consumed = end
+                    continue
         try:
             objs, leftover = _load_objects(body)
         except ValueError as e:

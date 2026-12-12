@@ -5,7 +5,11 @@ import json
 import re
 from typing import Iterator
 
-from .base import Message, Provider, ProviderError, RateLimitError, Reasoning, TransientError
+from .base import (Message, Provider, ProviderError, RateLimitError, Reasoning, Reply, StreamEnd, ToolCallEvent,
+                   TransientError, make_call)
+
+# Documented value for replaying a function call that Gemini did not produce itself (other provider/model).
+SKIP_SIGNATURE = "skip_thought_signature_validator"
 
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
@@ -14,8 +18,8 @@ class GeminiProvider(Provider):
     name = "gemini"
     label = "Google Gemini"
     key_env = "GEMINI_API_KEY"
-    default_model = "gemini-2.0-flash"
-    fallback_models = ["gemini-2.0-flash", "gemini-2.5-flash", "gemini-2.5-pro", "gemini-1.5-pro"]
+    default_model = "gemini-3.8-flash"
+    fallback_models = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview", "gemini-2.5-flash"]
 
     def __init__(self, *a, base_url: str = GEMINI_BASE, **kw):
         super().__init__(*a, **kw)
@@ -52,6 +56,10 @@ class GeminiProvider(Provider):
                 break
         return sorted(set(out))
 
+    def supports_tools(self, model: str) -> bool:
+        name = model.removeprefix("models/")
+        return name.startswith("gemini-") and not re.search(r"image|tts|embedding|audio|live", name)
+
     @staticmethod
     def convert_messages(messages: list[Message]) -> tuple[dict | None, list[dict]]:
         """OpenAI-style messages -> (systemInstruction, contents) with alternating roles."""
@@ -61,10 +69,26 @@ class GeminiProvider(Provider):
             if m["role"] == "system":
                 continue
             role = "model" if m["role"] == "assistant" else "user"
-            if contents and contents[-1]["role"] == role:  # Gemini requires alternation
-                contents[-1]["parts"][0]["text"] += "\n\n" + m["content"]
+            if m["role"] == "tool":
+                parts = [{"functionResponse": {"name": m.get("name", ""), "id": m.get("tool_call_id", ""),
+                                               "response": {"result": m["content"]}}}]
             else:
-                contents.append({"role": role, "parts": [{"text": m["content"]}]})
+                parts = [{"text": m["content"]}] if m["content"] or not m.get("tool_calls") else []
+                for i, c in enumerate(m.get("tool_calls") or []):
+                    part = {"functionCall": {"name": c["name"], "args": c.get("args") or {}, "id": c["id"]}}
+                    # Gemini 3 requires the signature back on the first call of each step, unchanged.
+                    sig = c.get("signature") or (SKIP_SIGNATURE if i == 0 else None)
+                    if sig:
+                        part["thoughtSignature"] = sig
+                    parts.append(part)
+            if contents and contents[-1]["role"] == role:  # Gemini requires alternation
+                last = contents[-1]["parts"]
+                if len(parts) == 1 and "text" in parts[0] and last and set(last[-1]) == {"text"}:
+                    last[-1]["text"] += "\n\n" + parts[0]["text"]
+                else:
+                    last.extend(parts)
+            else:
+                contents.append({"role": role, "parts": parts})
         if not contents:
             contents.append({"role": "user", "parts": [{"text": "Hello"}]})
         system = {"parts": [{"text": "\n\n".join(system_parts)}]} if system_parts else None
@@ -75,7 +99,7 @@ class GeminiProvider(Provider):
         """Only the 2.5+/3 families accept thinkingConfig; others reject the field."""
         return bool(re.search(r"gemini-(2\.5|[3-9])", model))
 
-    def _payload(self, messages, temperature, max_tokens, model: str = "") -> dict:
+    def _payload(self, messages, temperature, max_tokens, model: str = "", tools: list | None = None) -> dict:
         system, contents = self.convert_messages(messages)
         p: dict = {"contents": contents,
                    "generationConfig": {"temperature": temperature,
@@ -84,7 +108,23 @@ class GeminiProvider(Provider):
             p["generationConfig"]["thinkingConfig"] = {"includeThoughts": True}
         if system:
             p["systemInstruction"] = system
+        if tools:
+            decls = []
+            for t in tools:
+                decl = {"name": t["name"], "description": t["description"]}
+                if t["parameters"]["properties"]:           # an empty object schema is rejected
+                    decl["parameters"] = t["parameters"]
+                decls.append(decl)
+            p["tools"] = [{"functionDeclarations": decls}]
         return p
+
+    @staticmethod
+    def _extract_calls(obj: dict) -> list[dict]:
+        cands = obj.get("candidates") or []
+        parts = (cands[0].get("content") or {}).get("parts") or [] if cands else []
+        return [make_call(p["functionCall"].get("id"), p["functionCall"].get("name", ""),
+                          p["functionCall"].get("args"), p.get("thoughtSignature"))
+                for p in parts if isinstance(p.get("functionCall"), dict)]
 
     @staticmethod
     def _raise_api_error(err) -> None:
@@ -125,22 +165,28 @@ class GeminiProvider(Provider):
         parts = (cands[0].get("content") or {}).get("parts") or []
         return "".join(p.get("text", "") for p in parts if not p.get("thought"))
 
-    def _complete_request(self, messages, model, temperature, max_tokens) -> str:
+    def _complete_request(self, messages, model, temperature, max_tokens, tools=None) -> str:
         url = f"{self.base_url}/{self._model_path(model)}:generateContent"
         resp = self.http.post(url, headers=self._headers(),
-                              json=self._payload(messages, temperature, max_tokens, model), timeout=self.timeout)
+                              json=self._payload(messages, temperature, max_tokens, model, tools),
+                              timeout=self.timeout)
         self.check_response(resp)
         try:
-            return self._extract_text(resp.json())
+            obj = resp.json()
+            cands = obj.get("candidates") or []
+            reason = cands[0].get("finishReason", "") if cands else ""
+            return Reply(self._extract_text(obj), self._extract_calls(obj), reason)
         except ValueError as e:
             raise ProviderError("Invalid JSON from Gemini") from e
 
-    def _stream_request(self, messages, model, temperature, max_tokens) -> Iterator[str]:
+    def _stream_request(self, messages, model, temperature, max_tokens, tools=None) -> Iterator[str]:
         url = f"{self.base_url}/{self._model_path(model)}:streamGenerateContent"
         resp = self.http.post(url, headers=self._headers(), params={"alt": "sse"},
-                              json=self._payload(messages, temperature, max_tokens, model),
+                              json=self._payload(messages, temperature, max_tokens, model, tools),
                               timeout=self.timeout, stream=True)
         finished = False
+        reason = ""
+        calls: list[dict] = []
         try:
             self.check_response(resp)
             resp.encoding = "utf-8"   # SSE is UTF-8; without a charset requests assumes Latin-1
@@ -156,11 +202,16 @@ class GeminiProvider(Provider):
                     continue
                 for is_thought, text in self._extract_parts(obj):
                     yield Reasoning(text) if is_thought else text
+                calls.extend(self._extract_calls(obj))
                 cands = obj.get("candidates") or []
                 if cands and cands[0].get("finishReason"):
                     finished = True
+                    reason = cands[0]["finishReason"]
             if not finished:
                 # Clean close without a finishReason: the reply was cut short (connection dropped).
                 raise TransientError("The stream ended before the model finished (connection dropped?)")
+            for call in calls:
+                yield ToolCallEvent(call)
+            yield StreamEnd(reason)
         finally:
             resp.close()

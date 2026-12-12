@@ -12,7 +12,7 @@ from .base import Tool, ToolContext, ToolError, truncate
 
 DESTRUCTIVE_PATTERNS = [
     r"\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*\s+|--recursive|--force)",
-    r"\brm\b.*\s/(\s|$)",
+    r"\brm\b.*\s/(\s|$)", r"(^|[;&|]\s*)rm\s", r"\bfind\b.*\s-(delete|exec\s+rm)\b",
     r"\brmdir\b", r"\bunlink\b", r"\bshred\b", r"\bmkfs", r"\bdd\s+.*of=", r"\bfdisk\b",
     r">\s*/dev/(sd|nvme|mmcblk)", r"\bchmod\s+(-R\s+)?[0-7]*777", r"\bchown\s+-R",
     r"\bgit\s+(reset\s+--hard|clean\s+-[a-z]*f|push\s+.*(--force|-f\b)|checkout\s+--\s|branch\s+-D)",

@@ -81,11 +81,22 @@ class Database:
         self.conn = sqlite3.connect(self.path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.execute("PRAGMA busy_timeout = 5000")
+        if self.path != ":memory:":
+            self.conn.execute("PRAGMA journal_mode = WAL")      # survives an app kill mid-write
+            self.conn.execute("PRAGMA synchronous = NORMAL")
         self.init()
+
+    # Columns added after 1.0.0; old databases gain them in place, existing rows are untouched.
+    ADDED_COLUMNS = (("messages", "extra", "TEXT"), ("tasks", "detail", "TEXT"), ("tasks", "note", "TEXT"))
 
     def init(self) -> None:
         with self._lock:
             self.conn.executescript(SCHEMA)
+            for table, column, kind in self.ADDED_COLUMNS:
+                have = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+                if column not in have:
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
             self.conn.commit()
 
     def close(self) -> None:
@@ -173,10 +184,11 @@ class Database:
     def delete_session(self, session_id: int) -> None:
         self._exec("DELETE FROM sessions WHERE id=?", (session_id,))
 
-    def add_message(self, session_id: int, role: str, content: str) -> int:
+    def add_message(self, session_id: int, role: str, content: str, extra: dict | None = None) -> int:
         now = time.time()
-        cur = self._exec("INSERT INTO messages(session_id,role,content,created_at) VALUES(?,?,?,?)",
-                         (session_id, role, content, now))
+        blob = json.dumps(extra, default=str) if extra else None
+        cur = self._exec("INSERT INTO messages(session_id,role,content,created_at,extra) VALUES(?,?,?,?,?)",
+                         (session_id, role, content, now, blob))
         self._exec("UPDATE sessions SET updated_at=? WHERE id=?", (now, session_id))
         return int(cur.lastrowid)
 
@@ -186,18 +198,28 @@ class Database:
                              "ORDER BY id DESC LIMIT ?) ORDER BY id", (session_id, limit))
         else:
             rows = self._all("SELECT * FROM messages WHERE session_id=? ORDER BY id", (session_id,))
+        for r in rows:
+            try:
+                r["extra"] = json.loads(r["extra"]) if r.get("extra") else None
+            except ValueError:
+                r["extra"] = None
         return rows
 
     # ---- tasks
-    def replace_tasks(self, session_id: int, project_id: int | None, titles: list[str]) -> list[int]:
+    def replace_tasks(self, session_id: int, project_id: int | None, tasks: list) -> list[int]:
+        """tasks: titles, or dicts with 'title' plus details (acceptance, files, verify, depends_on) and status."""
         now = time.time()
         with self._lock:
             self.conn.execute("DELETE FROM tasks WHERE session_id=?", (session_id,))
             ids = []
-            for i, t in enumerate(titles):
+            for i, t in enumerate(tasks):
+                item = {"title": t} if isinstance(t, str) else dict(t)
+                title, status = item.pop("title"), item.pop("status", "pending")
+                note = item.pop("note", None)
                 cur = self.conn.execute(
-                    "INSERT INTO tasks(session_id,project_id,title,status,position,created_at,updated_at) "
-                    "VALUES(?,?,?,?,?,?,?)", (session_id, project_id, t, "pending", i, now, now))
+                    "INSERT INTO tasks(session_id,project_id,title,status,position,created_at,updated_at,detail,note) "
+                    "VALUES(?,?,?,?,?,?,?,?,?)",
+                    (session_id, project_id, title, status, i, now, now, json.dumps(item) if item else None, note))
                 ids.append(int(cur.lastrowid))
             self.conn.commit()
         return ids
@@ -205,8 +227,9 @@ class Database:
     def list_tasks(self, session_id: int) -> list[dict]:
         return self._all("SELECT * FROM tasks WHERE session_id=? ORDER BY position", (session_id,))
 
-    def update_task(self, task_id: int, status: str) -> None:
-        self._exec("UPDATE tasks SET status=?, updated_at=? WHERE id=?", (status, time.time(), task_id))
+    def update_task(self, task_id: int, status: str, note: str | None = None) -> None:
+        self._exec("UPDATE tasks SET status=?, note=COALESCE(?, note), updated_at=? WHERE id=?",
+                   (status, note, time.time(), task_id))
 
     # ---- agent runs
     def log_run(self, session_id: int, step: int, kind: str, name: str,

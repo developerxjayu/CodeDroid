@@ -471,7 +471,7 @@ def test_slash_model_provider_direct_and_menu(chat):
     app.handle_command("/model brand/new-model")
     assert app.providers.current_model() == "brand/new-model"
     app.handle_command("/provider gemini")
-    assert app.providers.current_name == "gemini" and app.providers.current_model() == "gemini-2.0-flash"
+    assert app.providers.current_name == "gemini" and app.providers.current_model() == "gemini-3.8-flash"
     app.handle_command("/provider nonsense")
     assert "Unknown provider" in ui.text()
     ui.feed("nvidia")
@@ -613,7 +613,7 @@ def test_command_output_becomes_a_collapsible_block_not_a_wall_of_text(make_app,
                tool_block("finish", summary="ran it")]
     app, ui = make_app([CHAT, 0, EXIT, True], replies=replies)
     app.settings.set("agent.auto_approve", "all")
-    lines = iter(["create a script that prints three lines and run it", "/menu"])
+    lines = iter(["run a command that prints three lines", "/menu"])
     app._read_input = lambda session: next(lines)
     run_menu(app)
     out = ui.text()

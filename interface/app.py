@@ -102,6 +102,9 @@ SETTING_ROWS = [
     ("agent.max_steps", "Max steps per task", "int", (0, 10 ** 30)),
     ("agent.max_tokens", "Max reply tokens", "int", (256, 10 ** 8)),
     ("agent.max_retries", "Retries after failures", "int", (0, 10 ** 6)),
+    ("agent.tool_mode", "Tool calling", "choice", ["auto", "native", "text"]),
+    ("agent.context_tokens", "Context tokens (0 = auto)", "int", (0, 10 ** 8)),
+    ("agent.max_minutes", "Max minutes per task (0 = no limit)", "int", (0, 10 ** 6)),
     ("agent.planning", "Plan tasks first", "choice", ["on", "off"]),
     ("agent.effort", "Default effort", "choice", list(EFFORT_LEVELS)),
     ("agent.command_timeout", "Command timeout (sec)", "int", (5, 86400)),
@@ -905,7 +908,7 @@ class CodeDroidApp:
         if not tasks:
             self.ui.info("No plan yet. Give the agent a task first.")
             return
-        mark = {"done": "✔", "pending": "○", "in_progress": "◐"}
+        mark = {"done": "✔", "pending": "○", "in_progress": "◐", "blocked": "⛔", "failed": "✘"}
         self.ui.table("Plan & progress", ["#", "Status", "Task"],
                       [[i, mark.get(t["status"], "○") + " " + t["status"], t["title"]] for i, t in enumerate(tasks, 1)])
 
@@ -1382,10 +1385,14 @@ class CodeDroidApp:
         c = self.ui.console
         for m in msgs:
             body = m["content"]
+            extra = m.get("extra") or {}
+            meta = extra.get("meta") or {}
+            if meta.get("nudge") or meta.get("tool_result") and m["role"] == "user":
+                continue                      # written by the agent loop, not by the person
             if m["role"] == "user" and not body.startswith("Tool `"):
                 c.print(Text.assemble(("❯ ", f"bold {WHITE}"), (body[:900] + ("…" if len(body) > 900 else ""), WHITE)))
             elif m["role"] == "assistant":
-                calls = len(re.findall(r"```tool", body))
+                calls = len(extra.get("tool_calls") or []) or len(re.findall(r"```tool", body))
                 body = strip_tool_blocks(body) or "(tool calls)"
                 if calls:
                     body += f"\n[{calls} tool call(s)]"

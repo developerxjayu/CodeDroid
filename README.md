@@ -86,7 +86,8 @@ Shortcuts at the chat prompt: F1 help · F2 model · F3 provider · F4 project �
 - Overwrites/edits show a **diff**, ask for approval, and copy the original to `~/.codedroid/backups/` first.
 - Shell commands ask for approval by default. Destructive patterns (`rm -rf`, `sudo`, `git reset --hard`,
   `curl | sh`, …) **always** ask, even with auto-approve on. Deleted directories are copied to backups first.
-- Loop limits: max steps (25), consecutive-failure retry limit (3), per-command timeout (120 s, process group killed).
+- Loop limits: progress-based loop detection, consecutive-failure retry limit (3), per-command timeout (120 s,
+  process group killed), optional step and time limits (both unlimited by default).
 - Settings → `agent.auto_approve`: `off` (default) · `edits` · `all` (never skips destructive prompts).
 - Detection of destructive commands is pattern-based and best-effort, not a sandbox. Review commands you approve.
 
@@ -132,8 +133,31 @@ listing, 401/429/5xx handling, retries). They have **not** been exercised agains
 services, because no credentials were available. The default model IDs are reasonable guesses; use
 *Settings → AI model* to discover what your key can access. Tavily was likewise tested with mocks only.
 
-The agent uses a text protocol (fenced `tool` JSON blocks) rather than native function calling, so any chat model
-works, but weaker models may format calls poorly; malformed calls are fed back and retried within the retry limit.
+The agent uses native function calling for model families that support it, and falls back to fenced `tool` JSON
+blocks for other models, or when the endpoint rejects tools (remembered per model).
+
+## How the agent loop works
+`request -> plan -> context -> model -> tool calls -> execute -> judge progress -> verify -> finish`
+
+- **Progress** (`core/progress.py`): calls are classified as inspect / modify / execute / verify. Any repeated
+  (call, result) since the last change is noticed, including A,B,C,A,B,C. Repeats are refused, then the run stops.
+  Too many reads without a change tells the model to implement.
+- **Context** (`core/context.py`): a per-model token budget (estimated from character counts). Old results are
+  collapsed only when space runs out, tool calls stay paired with results, and your current request is pinned.
+  Re-reading an unchanged section that is still visible returns a one-line notice; files are re-hashed every time.
+- **Completion**: `finish` is checked against what actually ran. Untested, failing or unchanged work is labelled as
+  such and its tasks stay open. "Verified" means a test or run succeeded after the last change, not that it covers
+  everything.
+- **Secrets**: `.env` values are masked, key files need approval, known key shapes are redacted from tool output.
+  This is best-effort pattern matching.
+
+| Setting | Values | Default |
+|---|---|---|
+| `agent.tool_mode` | `auto` / `native` / `text` | `auto` |
+| `agent.context_tokens` | history budget, 0 = automatic (max 48k) | `0` |
+| `agent.max_minutes` | 0 = no limit | `0` |
+
+Existing databases gain the new columns automatically; no data is rewritten.
 
 ## Troubleshooting
 - *"X_API_KEY is not set"* → add the key (Settings → API keys).

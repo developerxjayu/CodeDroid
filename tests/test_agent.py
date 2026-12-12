@@ -3,7 +3,7 @@ import json
 import pytest
 
 from core.executor import parse_tool_calls
-from core.memory import SessionMemory
+from core.memory import SessionMemory, flatten
 from core.orchestrator import Agent, AgentConfig
 from core.planner import parse_plan
 from providers.base import AuthError, ProviderError, RateLimitError
@@ -42,7 +42,7 @@ def test_memory_context_trims_and_keeps_first(db):
     mem.add("user", "FIRST REQUEST")
     for i in range(40):
         mem.add("assistant" if i % 2 == 0 else "user", f"msg {i} " + "x" * 3000)
-    ctx = mem.context(budget=20000)
+    ctx = flatten(mem.context(budget_tokens=6000), native=False)
     assert ctx[0]["content"].startswith("FIRST REQUEST") and "trimmed" in ctx[0]["content"]
     assert sum(len(m["content"]) for m in ctx) < 30000
     assert all(a["role"] != b["role"] for a, b in zip(ctx, ctx[1:]))   # roles alternate
@@ -149,7 +149,7 @@ def test_step_limit(env):
 
 def test_malformed_tool_calls_recover_then_abort(env):
     bad = "```tool\n{broken\n```"
-    agent, prov = env.make([PLAN, bad, tool_block("finish", summary="ok")])
+    agent, prov = env.make([PLAN, bad, tool_block("finish", status="blocked", summary="ok")])
     assert agent.run("implement x and run it").status == "finished"
     agent2, _ = env.make([PLAN] + [bad] * 8, max_retries=2)
     assert agent2.run("implement x and run it").status == "aborted"
@@ -227,9 +227,10 @@ def test_provider_errors_reported_not_raised(env):
     agent, _ = env.make([AuthError("bad key")])
     assert agent.run("implement x and run it").status == "error"
     # planning failure (non-auth) degrades to a single task, run continues
-    agent, _ = env.make([ProviderError("plan boom"), tool_block("finish", summary="done anyway")])
+    agent, _ = env.make([ProviderError("plan boom")] + [tool_block("finish", summary="done anyway")] * 2)
     r = agent.run("implement x and run it")
     assert r.status == "finished" and any(k == "warning" for k, _ in env.events)
+    assert r.outcome == "unchanged" and r.tasks_done == 0       # insisting does not make it "done"
 
 
 def test_destructive_requests_go_through_approval(env):

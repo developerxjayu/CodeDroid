@@ -151,7 +151,10 @@ class AgentRunner:
                            max_tokens=self.settings.get_int("agent.max_tokens", 8192),
                            # low effort skips the separate planning call (one task, no extra round trip)
                            planning=self.settings.is_on("agent.planning") and effort != "low",
-                           stream=self.settings.is_on("ui.stream"))
+                           stream=self.settings.is_on("ui.stream"),
+                           tool_mode=self.settings.get("agent.tool_mode"),
+                           context_tokens=self.settings.get_int("agent.context_tokens", 0),
+                           max_minutes=self.settings.get_int("agent.max_minutes", 0))
 
     def run(self, request: str, project: dict, session_id: int) -> RunResult | None:
         try:
