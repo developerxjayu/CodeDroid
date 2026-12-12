@@ -162,6 +162,64 @@ def test_prose_only_reply_is_final_answer(env):
     assert r.tool_calls == 0
 
 
+def test_announcing_without_acting_is_not_reported_as_done(env):
+    """Regression: after 2 nudges any prose reply ended the run and marked every task done (0 tool calls)."""
+    agent, prov = env.make([PLAN] + ["I'll inspect the project and the installed tooling first."] * 10)
+    r = agent.run("implement the web chatbot and run it")
+    assert r.status == "aborted" and r.tool_calls == 0
+    assert r.tasks_done == 0 and r.tasks_total == 2           # nothing was faked as complete
+    assert [t["status"] for t in env.db.list_tasks(env.sid)] != ["done", "done"]
+    assert "continue" in r.summary
+    hard = [m["content"] for req in prov.requests for m in req
+            if m["role"] == "user" and "Do NOT write plans" in m["content"]]
+    assert hard and "```tool" in hard[0]                       # the escalated nudge shows a concrete example call
+
+
+def test_stall_nudges_follow_the_retry_setting(env):
+    said = "I'll inspect the project first."
+    agent, prov = env.make([PLAN] + [said] * 20, max_retries=5)
+    r = agent.run("implement the web chatbot and run it")
+    assert r.status == "aborted" and r.steps == 6              # first reply + 5 nudged replies
+    agent, prov = env.make([PLAN] + [said] * 20, max_retries=1, max_nudges=0)
+    assert agent.run("implement the web chatbot and run it").steps == 2
+
+
+def test_stall_streak_resets_after_the_model_acts_again(env):
+    said = "I'll check the folder."
+    agent, _ = env.make([PLAN, said, tool_block("list_dir"), said, tool_block("project_info"), said,
+                         tool_block("finish", summary="listed and inspected")], max_retries=1, max_nudges=1)
+    r = agent.run("implement the web chatbot and run it")
+    assert r.status == "finished" and r.tool_calls == 2        # three separate stalls, none exceeded the limit
+
+
+def test_closing_prose_after_real_work_is_accepted(env):
+    agent, prov = env.make([PLAN, tool_block("write_file", path="a.txt", content="x"),
+                            "All done: a.txt now exists."])
+    r = agent.run("create a.txt and verify it")
+    assert r.status == "finished" and r.tool_calls == 1 and len(prov.requests) == 3   # no nudge needed
+    agent, prov = env.make([PLAN, tool_block("write_file", path="b.txt", content="x")]
+                           + ["b.txt is written and contains the letter x."] * 6)
+    r = agent.run("create b.txt and verify it")
+    assert r.status == "finished" and r.tool_calls == 1        # never calls finish, but promises nothing more
+
+
+def test_claiming_done_without_running_anything_is_not_believed(env):
+    agent, _ = env.make([PLAN] + ["Everything is complete."] * 10)
+    r = agent.run("implement the web chatbot and run it")
+    assert r.status == "aborted" and r.tasks_done == 0
+
+
+def test_let_me_know_is_not_an_announcement():
+    from core.orchestrator import announces_action
+    assert announces_action("I'll inspect the project first.")
+    assert announces_action("I’ll inspect the project and installed Kilo tooling first.")   # curly apostrophe
+    assert announces_action("I’m inspecting the project and local executables now.")
+    assert announces_action("Let me check the config, then run the tests.")
+    assert announces_action("Next, I will create the server file.")
+    assert not announces_action("Done. Let me know if you want changes.")
+    assert not announces_action("I created app.py and ran the tests; all pass.")
+
+
 def test_provider_errors_reported_not_raised(env):
     agent, _ = env.make([PLAN, RateLimitError("429 again")])
     r = agent.run("implement x and run it")

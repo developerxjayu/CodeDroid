@@ -32,7 +32,8 @@ Put each tool call in its own fenced block containing ONE JSON object:
 ## Rules
 - Chatting: if the user only greets you, thanks you or asks a question, answer in plain text.
   Do not use tools, do not call finish, and do not announce a plan for small talk.
-- Before you act, write 1-3 plain sentences (outside tool blocks) saying what you will do and why.
+- Before you act, write 1-3 plain sentences (outside tool blocks) saying what you will do and why, and put the
+  tool block in that SAME reply. A reply that only says what you will do, with no tool block, does nothing.
 - You may output several tool blocks in one reply; they run in order and you then receive the real output.
   Never invent tool output. Never describe a result you have not seen.
 - Keep every tool call small: at most ~120 lines of file content per call. For a bigger file, create it with
@@ -87,6 +88,37 @@ def is_conversational(text: str) -> bool:
     return t.endswith("?") and len(words) <= 18 and not (set(words) & SOFT_ACTIONS)
 
 
+_VERBS = (r"inspect|check|look|read|write|creat|build|run|install|set ?up|scaffold|implement|add|updat|fix|test|"
+          r"verif|investigat|explor|examin|search|open|list|review|mak|start|begin|us|call|configur|edit|replac|"
+          r"generat|document|continu|clon|download|fetch|find")
+# "I'll inspect the project", "Let me check...", "Next I will run...": promises work instead of doing it.
+_FUTURE = re.compile(
+    r"\b(?:i['’]?ll|i will|let me|let['’]s|i['’]?m going to|i am going to|next,? i|now,? i|first,? i)\s+"
+    r"(?:(?:now|first|also|then|next|just|start|begin|go ahead and|proceed to|try to)\s+)*(?:" + _VERBS + r")",
+    re.I)
+# "I'm inspecting the project now": same thing in the progressive.
+_PROGRESSIVE = re.compile(
+    r"\bi(?:['’]?m| am)\s+(?:now |first |currently )?(?:inspecting|checking|starting|building|creating|running|"
+    r"looking|reading|writing|installing|setting up|investigating|exploring|examining|searching|reviewing|"
+    r"implementing|adding|updating|fixing|testing|verifying|opening|listing|configuring|generating|continuing)\b",
+    re.I)
+_CLAIMS_DONE = re.compile(r"\b(done|complete|completed|finished|all set)\b", re.I)
+
+
+def announces_action(text: str) -> bool:
+    """True if the reply promises further work ("I'll inspect ...") rather than reporting it."""
+    return bool(_FUTURE.search(text) or _PROGRESSIVE.search(text))
+
+
+STALL_NUDGE = ("You replied without calling a tool or finish. If the whole task is complete and verified, "
+               "call finish with a summary. Otherwise carry out the next step now with a tool call.")
+STALL_NUDGE_HARD = (
+    "You are describing what you will do instead of doing it, and nothing has run. Do NOT write plans or "
+    "announcements. Reply with a tool block now, for example:\n\n"
+    "```tool\n{\"tool\": \"project_info\", \"args\": {}}\n```\n\n"
+    "Use whichever tool performs the next step. If you are truly finished or blocked, call finish.")
+
+
 @dataclass
 class AgentConfig:
     max_steps: int = 0            # 0 = unlimited
@@ -95,7 +127,7 @@ class AgentConfig:
     planning: bool = True
     stream: bool = True
     detect_chat: bool = True      # skip planning for greetings / simple questions
-    max_nudges: int = 2           # times we push the model on when it stops without finishing
+    max_nudges: int = 2           # replies without a tool call tolerated in a row (at least max_retries are)
     loop_warn: int = 4            # identical successful calls in a row before a warning
     loop_abort: int = 8           # ... before giving up
 
@@ -236,7 +268,8 @@ class Agent:
                 self.emit("error", {"text": str(e)})
                 return self._result("error", str(e))
 
-        failures_in_row = total_failures = tool_count = nudges = trunc_in_row = 0
+        failures_in_row = total_failures = tool_count = stalls = trunc_in_row = 0
+        stall_limit = max(cfg.max_nudges, cfg.max_retries)
         last_failed_sig = None
         same_fail_count = 0
         last_ok_sig = None
@@ -308,17 +341,30 @@ class Agent:
                 done, total = self._counts()
                 pending = total > done
                 asking = text.rstrip().endswith("?")
-                claims_done = bool(re.search(r"\b(done|complete|completed|finished|all set)\b", text.lower()))
-                if not chat_mode and pending and not asking and not claims_done and nudges < cfg.max_nudges:
-                    nudges += 1
-                    self.memory.add("user", (
-                        "You replied without calling a tool or finish. If the whole task is complete and verified, "
-                        "call finish with a summary. Otherwise carry out the next step now with a tool call."))
-                    continue
+                announces = announces_action(text)
+                # A closing summary is only believable if something actually ran and it promises nothing more.
+                wraps_up = tool_count > 0 and not announces and bool(_CLAIMS_DONE.search(text))
+                if not chat_mode and pending and not asking and not wraps_up:
+                    if stalls < stall_limit:
+                        stalls += 1
+                        self.emit("warning", {"text": f"No tool call in that reply; pushing the model on "
+                                                      f"({stalls}/{stall_limit})."})
+                        self.memory.add("user", STALL_NUDGE if stalls == 1 else STALL_NUDGE_HARD)
+                        continue
+                    if announces or tool_count == 0:
+                        # Never report unfinished work as done: leave the tasks open so "continue" can resume.
+                        msg = (f"Stopped: the model kept {'announcing what it would do' if announces else 'replying'} "
+                               f"without calling any tool ({done}/{total} tasks done, {tool_count} tool calls). "
+                               "Send \"continue\" to try again, or switch to a model that follows tool instructions better.")
+                        self.emit("error", {"text": msg})
+                        return self._result("aborted", msg, steps=step, tool_calls=tool_count,
+                                            failures=total_failures)
+                    # Real work was done and the closing reply promises nothing more: accept it as the answer.
                 self._finish_tasks()
                 return self._result("finished", strip_tool_blocks(text) or text.strip(), steps=step,
                                     tool_calls=tool_count, failures=total_failures, shown=True, chat=chat_mode and tool_count == 0)
 
+            stalls = 0          # the model is acting again: the next stall gets a fresh set of nudges
             results_text: list[str] = []
             if parse_errors:
                 results_text.append("Some tool blocks were invalid and were skipped: " + "; ".join(parse_errors))

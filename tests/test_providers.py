@@ -130,6 +130,27 @@ def test_stream_that_ends_without_finish_marker_is_retried():
     assert len(s2.calls) == 4
 
 
+def _raw_sse_response(body: str, encoding="ISO-8859-1"):
+    """A real requests.Response as the adapter builds it for `text/event-stream` with no charset."""
+    import io
+    r = requests.Response()
+    r.status_code = 200
+    r.raw = io.BytesIO(body.encode("utf-8"))
+    r.encoding = encoding
+    return r
+
+
+def test_utf8_streams_are_not_garbled_when_server_sends_no_charset():
+    """Regression: requests defaults text/* to Latin-1, turning "I'll" (curly) into "Iâll"."""
+    text = "I’ll — 日本語 ✓"
+    nvidia = "data: " + json.dumps({"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]},
+                                   ensure_ascii=False) + "\n\ndata: [DONE]\n\n"
+    assert nv(FakeSession([_raw_sse_response(nvidia)])).chat(MSGS, "m") == text
+    gemini = "data: " + json.dumps({"candidates": [{"content": {"parts": [{"text": text}]},
+                                                    "finishReason": "STOP"}]}, ensure_ascii=False) + "\n\n"
+    assert gm(FakeSession([_raw_sse_response(gemini)])).chat(MSGS, "m") == text
+
+
 def test_finish_reason_alone_counts_as_finished():
     line = "data: " + json.dumps({"choices": [{"delta": {"content": "hi"}, "finish_reason": "stop"}]})
     s = FakeSession([FakeResp(lines=[line])])

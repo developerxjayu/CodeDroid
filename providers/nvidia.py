@@ -64,6 +64,7 @@ class NvidiaProvider(Provider):
         finished = False
         try:
             self.check_response(resp)
+            resp.encoding = "utf-8"   # SSE is UTF-8; without a charset requests assumes Latin-1 ("Iâll")
             for raw in resp.iter_lines(decode_unicode=True):
                 if not raw:
                     continue
