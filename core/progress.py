@@ -17,7 +17,7 @@ INSPECT, MODIFY, EXECUTE, VERIFY, POLL = "inspect", "modify", "execute", "verify
 _KINDS = {
     "read_file": INSPECT, "list_dir": INSPECT, "search_files": INSPECT, "project_info": INSPECT,
     "check_toolchain": INSPECT, "git_status": INSPECT, "git_diff": INSPECT, "git_log": INSPECT,
-    "web_search": INSPECT, "web_fetch": INSPECT,
+    "web_search": INSPECT, "web_fetch": INSPECT, "search_history": INSPECT,
     "write_file": MODIFY, "append_file": MODIFY, "edit_file": MODIFY, "make_dir": MODIFY, "delete_path": MODIFY,
     "move_path": MODIFY, "git_init": MODIFY, "git_commit": MODIFY, "git_branch": MODIFY,
     "run_command": EXECUTE, "start_process": EXECUTE, "stop_process": EXECUTE, "restart_process": EXECUTE,
@@ -26,10 +26,11 @@ _KINDS = {
 _READ_ONLY_CMD = {"cat", "ls", "head", "tail", "grep", "rg", "find", "wc", "pwd", "tree", "stat", "file", "du", "which"}
 _TRIVIAL_CMD = {"echo", "printf", "true", "cd", "mkdir", "touch", "sleep", "env", "date", "whoami", "clear", "export"}
 _SETUP_CMD = re.compile(r"^\s*(?:pip3?|pkg|apt(?:-get)?|npm (?:i|install|ci|init)|yarn (?:add|install)|git)\b")
-_CHECK_CMD = re.compile(r"\b(?:pytest|unittest|py_compile|compileall|mypy|ruff|flake8|pylint|eslint|tsc|"
-                        r"jest|vitest|test|check|lint|build|make|cargo|go vet)\b|(?:^|\s)--?check\b")
-_RUNNERS = {"python", "python3", "node", "deno", "bun", "ruby", "php", "bash", "sh", "java", "lua", "perl", "go",
-            "cargo", "npm", "make", "pytest", "curl"}
+_CHECKERS = {"pytest", "mypy", "ruff", "flake8", "pylint", "eslint", "tsc", "jest", "vitest", "gcc", "g++",
+             "clang", "clang++", "javac", "rustc"}
+_INTERPRETERS = {"python", "python3", "node", "deno", "bun", "ruby", "php", "bash", "sh", "java", "lua", "perl", "curl"}
+_BUILD_TOOLS = {"npm", "yarn", "pnpm", "make", "cargo", "go", "gradle", "mvn"}
+_BUILD_GOALS = {"test", "check", "build", "lint", "run", "start", "vet", "verify", "typecheck"}
 CODE_EXT = (".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".java", ".kt", ".c", ".cc", ".cpp", ".h",
             ".rs", ".go", ".rb", ".php", ".sh", ".lua", ".swift", ".cs", ".pl")
 
@@ -37,18 +38,30 @@ BLOCK_REPEAT = 3        # the Nth identical call with an identical outcome is no
 WARN_REPEAT = 2
 
 
-def _command_words(cmd: str) -> list[str]:
-    """The program name of every segment of a shell command line."""
-    heads = []
-    for segment in re.split(r"&&|\|\||[;|]", cmd):
+def _segments(cmd: str) -> list[list[str]]:
+    """[program, args...] for every part of a shell command line."""
+    out = []
+    for segment in re.split(r"&&|\|\||[;|\n]", cmd):
         try:
             words = shlex.split(segment)
         except ValueError:
             words = segment.split()
         words = [w for w in words if not re.match(r"^[A-Za-z_]\w*=", w)]
         if words:
-            heads.append(words[0].rsplit("/", 1)[-1])
-    return heads
+            path = words[0]
+            out.append([path if path.startswith("./") else path.rsplit("/", 1)[-1], *words[1:]])
+    return out
+
+
+def _runs_something(words: list[str]) -> bool:
+    prog, args = words[0], words[1:]
+    if args and all(a in ("--version", "-v", "-V", "--help", "-h") for a in args):
+        return False
+    if prog in _CHECKERS or prog.startswith("./") or "--check" in args:
+        return True
+    if prog in _BUILD_TOOLS:
+        return prog == "make" or any(a in _BUILD_GOALS for a in args[:2])
+    return prog in _INTERPRETERS
 
 
 def classify(name: str, args: dict, modified: set[str] | None = None) -> str:
@@ -56,20 +69,15 @@ def classify(name: str, args: dict, modified: set[str] | None = None) -> str:
     if name != "run_command":
         return kind
     cmd = str(args.get("command", ""))
-    heads = _command_words(cmd)
-    if not heads:
+    segments = _segments(cmd)
+    if not segments:
         return EXECUTE
+    heads = [s[0] for s in segments]
     if all(h in _READ_ONLY_CMD or h in _TRIVIAL_CMD for h in heads) and ">" not in cmd and "-delete" not in cmd:
         return INSPECT
     if _SETUP_CMD.match(cmd):
         return EXECUTE
-    useful = [h for h in heads if h not in _TRIVIAL_CMD and h not in _READ_ONLY_CMD]
-    if not useful:
-        return EXECUTE
-    runs_changed_file = any(p.rsplit("/", 1)[-1] in cmd for p in (modified or ()) if p)
-    if _CHECK_CMD.search(cmd) or runs_changed_file or any(h in _RUNNERS or h.startswith("./") for h in useful):
-        return VERIFY
-    return EXECUTE
+    return VERIFY if any(map(_runs_something, segments)) else EXECUTE
 
 
 def signature(name: str, args: dict) -> str:
@@ -83,6 +91,8 @@ class ProgressTracker:
         self.implementation = implementation        # does the request ask for something to change?
         self.inspect_budget = inspect_budget if implementation else inspect_budget * 4
         self.modified: set[str] = set()             # files this run wrote, edited, moved or deleted
+        self.written: set[str] = set()              # ... of which these have new content to test
+        self.removed: set[str] = set()              # ... and these were deleted or moved away
         self.changes = 0                            # successful state changes
         self.check_after_change: bool | None = None  # result of the last verification since the last change
         self.checks: list[tuple[str, bool]] = []
@@ -127,7 +137,8 @@ class ProgressTracker:
     def record(self, name: str, args: dict, ok: bool, output: str) -> None:
         kind = classify(name, args, self.modified)
         sig = self._signature(name, args)
-        outcome = hashlib.sha1(f"{ok}{re.sub(r'[0-9]+(?:[.][0-9]+)?s\b', '', output)}".encode("utf-8", "replace")).hexdigest()
+        stable = re.sub(r"[0-9]+(?:[.][0-9]+)?s\b", "", output)      # timings differ between identical runs
+        outcome = hashlib.sha1(f"{ok}{stable}".encode("utf-8", "replace")).hexdigest()
         self._last[sig] = outcome
         self._seen[(sig, outcome)] += 1
         count = self._seen[(sig, outcome)]
@@ -145,6 +156,14 @@ class ProgressTracker:
             for key in ("path", "dst", "src"):
                 if args.get(key):
                     self.modified.add(str(args[key]))
+            gone = args.get("path") if name == "delete_path" else args.get("src") if name == "move_path" else None
+            if gone:
+                self.removed.add(str(gone))
+                self.written.discard(str(gone))
+            made = args.get("dst") if name == "move_path" else None if name == "delete_path" else args.get("path")
+            if made:
+                self.written.add(str(made))
+                self.removed.discard(str(made))
         if changed:
             # The project moved on: earlier reads and runs may legitimately be repeated.
             self.changes += 1
@@ -180,7 +199,7 @@ class ProgressTracker:
 
     @property
     def code_changed(self) -> bool:
-        return any(p.lower().endswith(CODE_EXT) for p in self.modified)
+        return any(p.lower().endswith(CODE_EXT) for p in self.written)
 
     def facts(self) -> str:
         """A compact record that survives context trimming."""

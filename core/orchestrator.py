@@ -16,7 +16,7 @@ from providers.base import (AuthError, ContextLengthError, ProviderError, RateLi
 from tools.base import ToolContext, ToolRegistry, ToolResult
 from tools.project import inspect_project
 
-from .context import covers, estimate_tokens, history_budget
+from .context import ContextManager, covers, estimate_tokens, history_budget
 from .executor import Executor, ToolCall, is_truncated, parse_tool_calls, split_think, strip_tool_blocks
 from .memory import SessionMemory, flatten
 from .planner import Planner, normalize_task
@@ -90,8 +90,18 @@ PSEUDO_SPECS = [
 
 # Verbs that ask for something to change (as opposed to looking, explaining or running).
 CHANGE_WORDS = {"create", "build", "make", "write", "fix", "add", "edit", "delete", "remove", "implement", "refactor",
-                "update", "change", "generate", "setup", "convert", "migrate", "rename", "move", "develop", "code",
-                "design", "improve", "optimize", "upgrade", "debug", "configure"}
+                "update", "change", "generate", "setup", "convert", "migrate", "rename", "move", "develop", "improve", "optimize", "upgrade", "debug", "configure"}
+_QUESTION = re.compile(r"^\s*(what|why|how|where|which|who|when|is|are|does|do|explain|describe|summari[sz]e|review|"
+                       r"analy[sz]e|tell me|show me|can you (explain|tell|describe))\b", re.I)
+_REMOVAL = re.compile(r"\b(delete|remove|rename|move)\b", re.I)
+
+
+def wants_change(request: str) -> bool:
+    if _QUESTION.match(request) and not re.search(r"\b(and|then)\s+(fix|add|implement|update|change)\b", request, re.I):
+        return False
+    return bool(set(re.findall(r"[a-z]+", request.lower())) & CHANGE_WORDS)
+
+
 _CONTINUE = re.compile(r"^\s*(continue|resume|go on|keep going|carry on|proceed|try again)\b", re.I)
 OPEN_STATUSES = ("pending", "in_progress", "blocked", "failed")
 
@@ -235,6 +245,10 @@ class Agent:
         self.cancel = threading.Event()          # set from another thread to stop the run at the next safe point
         ctx.cancelled = self.cancel.is_set
         ctx.in_context = self._already_visible
+        ctx.history = lambda: [m["content"] for m in self.memory.all() if m["content"]]
+        self._trimmed = False
+        self._request = ""
+        self._reply_cap = 0            # lowered if the model rejects the configured max reply tokens
         self.tracker = ProgressTracker(inspect_budget=self.config.inspect_budget)
         self.native = self._pick_tool_mode()
         self._context: list[dict] = []
@@ -277,6 +291,15 @@ class Agent:
             raise KeyboardInterrupt
 
     # ------------------------------------------------------------ prompt
+    def _hidden_tools(self) -> set[str]:
+        """Tools that cannot be useful right now are not advertised (fewer tokens, fewer wrong picks)."""
+        hidden = set()
+        if not self._trimmed:
+            hidden.add("search_history")                     # everything is still in front of the model
+        if not (self.ctx.root / ".git").exists() and not re.search(r"\b(git|commit|branch|repo\w*)\b",
+                                                                  self._request, re.I):
+            hidden |= {"git_status", "git_diff", "git_log", "git_commit", "git_branch"}
+        return hidden
     def _plan_text(self) -> str:
         rows = []
         for i, t in enumerate(self.db.list_tasks(self.session_id), 1):
@@ -295,7 +318,7 @@ class Agent:
     def _system(self) -> str:
         env = f"{platform.system()} {platform.machine()}, Python {platform.python_version()}"
         calling = NATIVE_CALLING if self.native else TEXT_CALLING.replace("{{", "{").replace("}}", "}").replace(
-            "{tools}", self.registry.describe())
+            "{tools}", self.registry.describe(self._hidden_tools()))
         if self._tree is None or self._tree[0] != self.tracker.changes:
             self._tree = (self.tracker.changes, self._project_context() or "(empty project)")
         prompt = SYSTEM_PROMPT.format(root=self.ctx.root, env=env, calling=calling, plan=self._plan_text(),
@@ -314,10 +337,15 @@ class Agent:
     # ------------------------------------------------------------ llm
     def _messages(self) -> list[dict]:
         system = self._system()
-        tools_tokens = estimate_tokens(json.dumps(self.registry.specs() + PSEUDO_SPECS)) if self.native else 0
+        specs = self.registry.specs(self._hidden_tools()) + PSEUDO_SPECS
+        tools_tokens = estimate_tokens(json.dumps(specs)) if self.native else 0
         budget = history_budget(self.model, estimate_tokens(system) + tools_tokens, self.config.max_tokens,
                                 self.config.context_tokens, self._shrink)
-        self._context = self.memory.context(budget, self.tracker.facts())
+        full = self.memory.repaired()
+        self._context = ContextManager(budget).build(full, self.tracker.facts())
+        if not self._trimmed and self._context != full:
+            self._trimmed = True                             # from now on offer search_history
+            system = self._system()
         return [{"role": "system", "content": system}] + flatten(self._context, self.native)
 
     def _call_llm(self) -> tuple[str, str]:
@@ -340,10 +368,12 @@ class Agent:
 
         remember = False
         while True:
-            kwargs = {"tools": self.registry.specs() + PSEUDO_SPECS} if self.native else {}
             try:
-                text = self.provider.chat(self._messages(), self.model, stream=self.config.stream, on_token=on_token,
-                                          on_reasoning=on_reasoning, max_tokens=self.config.max_tokens or None,
+                messages = self._messages()
+                kwargs = ({"tools": self.registry.specs(self._hidden_tools()) + PSEUDO_SPECS} if self.native else {})
+                text = self.provider.chat(messages, self.model, stream=self.config.stream, on_token=on_token,
+                                          on_reasoning=on_reasoning,
+                                          max_tokens=self._reply_cap or self.config.max_tokens or None,
                                           on_retry=on_retry, **kwargs)
                 if remember:        # only once the text request worked do we know tools were the problem
                     self.db.set_pref(self._cap_key(), "text")
@@ -352,13 +382,19 @@ class Agent:
                 if not self.native:
                     raise
                 self.native = False
-                remember = self.config.tool_mode == "auto"
+                remember = self.config.tool_mode == "auto" and not any(m.get("tool_calls") for m in self._context)
                 self.emit("warning", {"text": "This model rejected native tool calling; using text tool blocks."})
             except ContextLengthError:
                 if self._shrink >= 3:
                     raise
                 self._shrink += 1
                 self.emit("warning", {"text": "The request was too long for this model; trimming the context."})
+            except ProviderError as e:
+                asked = self._reply_cap or self.config.max_tokens or 0
+                if asked <= 1024 or not re.search(r"max_?(completion_|output_?)?tokens", str(e), re.I):
+                    raise
+                self._reply_cap = max(1024, asked // 2)
+                self.emit("warning", {"text": f"This model rejects long replies; limiting them to {self._reply_cap} tokens."})
         self._native_calls = list(getattr(text, "tool_calls", []) or [])
         self._finish_reason = str(getattr(text, "finish_reason", "") or "")
         inline, content = split_think(str(text))
@@ -434,7 +470,9 @@ class Agent:
         return (json.loads(task["detail"]) if task.get("detail") else {}).get("files") or []
 
     def _missing_files(self, task: dict) -> list[str]:
-        return [f for f in self._task_files(task) if not (self.ctx.root / f).exists()]
+        if _REMOVAL.search(task["title"]):
+            return []                       # the files named are meant to disappear or move
+        return [f for f in self._task_files(task) if not (self.ctx.root / f).exists() and f not in self.tracker.removed]
 
     def _task_done(self, raw) -> str:
         try:
@@ -534,14 +572,14 @@ class Agent:
 
     def _run(self, request: str) -> RunResult:
         cfg = self.config
+        self._request = request
         self.memory.add("user", request)
         if not self.db.get_session(self.session_id)["title"]:
             self.db.set_session_title(self.session_id, request.strip().splitlines()[0])
 
         resumed = bool(_CONTINUE.match(request)) and self._resume_plan()
         chat_mode = not resumed and cfg.detect_chat and is_conversational(request)
-        words = set(re.findall(r"[a-z]+", request.lower()))
-        self.tracker = ProgressTracker(implementation=bool(words & CHANGE_WORDS), inspect_budget=cfg.inspect_budget,
+        self.tracker = ProgressTracker(implementation=wants_change(request), inspect_budget=cfg.inspect_budget,
                                        stamp=self._stamp)
         if resumed:
             self.tracker.implementation = True
@@ -641,6 +679,12 @@ class Agent:
                 announces = announces_action(text)
                 # A closing summary is only believable if something actually ran and it promises nothing more.
                 wraps_up = tool_count > 0 and not announces and bool(_CLAIMS_DONE.search(text))
+                # A question ("explain ...") is answered in prose; that answer is the result, not a stall.
+                answered = not self.tracker.implementation and bool(_QUESTION.match(request)) and not announces
+                if answered and not chat_mode:
+                    if tool_count:
+                        self._close_tasks("done")
+                    return self._result("finished", text.strip(), shown=True, **counts())
                 if not chat_mode and pending and not asking and not wraps_up:
                     if stalls < stall_limit:
                         stalls += 1
@@ -692,55 +736,60 @@ class Agent:
                     if meta:
                         reads.append(meta)
 
-            for index, call in enumerate(calls):
-                if finished is not None:
-                    reply_to(index, call.name, "Not run: finish ends the run.")
-                    continue
-                if native and native[index]["error"]:
-                    malformed = True
-                    reply_to(index, call.name, f"ERROR\nNot run: {native[index]['error']}. Send the call again.")
-                    continue
-                if call.name == "finish":
-                    status = str(call.args.get("status") or "completed").lower()
-                    if any_fail and status == "completed":
-                        reply_to(index, "finish", "finish rejected: a call in the same reply failed and you have "
-                                                  "not seen its output yet. Read it first.")
+            try:
+                for index, call in enumerate(calls):
+                    if finished is not None:
+                        reply_to(index, call.name, "Not run: finish ends the run.")
                         continue
-                    outcome, reason = self._gate_finish(status)
-                    if outcome is None:
-                        notes.append(reason)
-                        reply_to(index, "finish", reason)
+                    if native and native[index]["error"]:
+                        malformed = True
+                        reply_to(index, call.name, f"ERROR\nNot run: {native[index]['error']}. Send the call again.")
                         continue
-                    finished = (outcome, str(call.args.get("summary", "")).strip() or "Task complete.")
-                    reply_to(index, "finish", "OK")
-                    continue
-                if call.name == "task_done":
-                    reply_to(index, "task_done", self._task_done(call.args.get("index", 0)))
-                    continue
-                if call.name == "update_plan":
-                    reply_to(index, "update_plan", self._update_plan(call.args.get("tasks")))
-                    continue
-                self._check_cancel()
-                why = self.tracker.should_block(call.name, call.args)
-                self.emit("tool_call", {"name": call.name, "args": call.args})
-                if why:
-                    blocked += 1
-                    self.tracker.blocked_call(call.name, call.args)
-                    result = ToolResult(False, why)
-                else:
-                    self._start_current_task()
-                    result = self.executor.run(call)
-                    tool_count += 1
-                    self.tracker.record(call.name, call.args, result.ok, result.output)
-                self.db.log_run(self.session_id, self.step, "tool", call.name, self.ctx.redact(
-                    json.dumps(call.args, default=str)), result.output, result.ok)
-                self.emit("tool_result", {"name": call.name, "ok": result.ok, "output": result.output})
-                reply_to(index, call.name, result.render(), result.meta)
-                if not result.ok and not why:
-                    any_fail = True
-                    sig = (call.name, json.dumps(call.args, sort_keys=True, default=str)[:300])
-                    same_fail_count = same_fail_count + 1 if sig == last_failed_sig else 1
-                    last_failed_sig = sig
+                    if call.name == "finish":
+                        status = str(call.args.get("status") or "completed").lower()
+                        if any_fail and status == "completed":
+                            reply_to(index, "finish", "finish rejected: a call in the same reply failed and you have "
+                                                      "not seen its output yet. Read it first.")
+                            continue
+                        outcome, reason = self._gate_finish(status)
+                        if outcome is None:
+                            notes.append(reason)
+                            reply_to(index, "finish", reason)
+                            continue
+                        finished = (outcome, str(call.args.get("summary", "")).strip() or "Task complete.")
+                        reply_to(index, "finish", "OK")
+                        continue
+                    if call.name == "task_done":
+                        reply_to(index, "task_done", self._task_done(call.args.get("index", 0)))
+                        continue
+                    if call.name == "update_plan":
+                        reply_to(index, "update_plan", self._update_plan(call.args.get("tasks")))
+                        continue
+                    self._check_cancel()
+                    why = self.tracker.should_block(call.name, call.args)
+                    self.emit("tool_call", {"name": call.name, "args": call.args})
+                    if why:
+                        blocked += 1
+                        self.tracker.blocked_call(call.name, call.args)
+                        result = ToolResult(False, why)
+                    else:
+                        self._start_current_task()
+                        result = self.executor.run(call)
+                        tool_count += 1
+                        self.tracker.record(call.name, call.args, result.ok, result.output)
+                    self.db.log_run(self.session_id, self.step, "tool", call.name, self.ctx.redact(
+                        json.dumps(call.args, default=str)), result.output, result.ok)
+                    self.emit("tool_result", {"name": call.name, "ok": result.ok, "output": result.output})
+                    reply_to(index, call.name, result.render(), result.meta)
+                    if not result.ok and not why:
+                        any_fail = True
+                        sig = (call.name, json.dumps(call.args, sort_keys=True, default=str)[:300])
+                        same_fail_count = same_fail_count + 1 if sig == last_failed_sig else 1
+                        last_failed_sig = sig
+            except BaseException:
+                if results_text:            # text mode: do not lose what already ran
+                    self._tool_feedback(results_text + ["(the run stopped before the remaining calls)"], reads)
+                raise
             self.tracker.end_turn()
 
             if finished is not None:

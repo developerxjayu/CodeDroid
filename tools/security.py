@@ -9,6 +9,7 @@ from pathlib import Path
 from config.settings import KEY_NAMES, parse_env_file
 
 REDACTED = "[REDACTED-BY-CODEDROID]"
+OMITTED = "...[content omitted from history by CodeDroid]"
 
 # .env-style files: readable, but every value is masked (the model still sees the variable names).
 ENV_GLOBS = (".env", ".env.*", "*.env")
@@ -32,7 +33,20 @@ _PATTERNS = [re.compile(p) for p in (
 )]
 _PRIVATE_KEY_FLAGS = re.S
 _PATTERNS[-1] = re.compile(_PATTERNS[-1].pattern, _PRIVATE_KEY_FLAGS)
-_SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSW|PWD|CREDENTIAL|AUTH|DSN|DATABASE_URL", re.I)
+_SECRET_WORDS = {"KEY", "APIKEY", "TOKEN", "SECRET", "PASS", "PASSWORD", "PASSWD", "PWD", "CREDENTIAL",
+                 "CREDENTIALS", "DSN", "AUTH"}
+_SETTING_WORDS = {"METHOD", "TYPE", "MODE", "ENABLED", "PATH", "FILE", "DIR", "NAME", "LENGTH", "EXPIRY", "TTL"}
+_URL_PASSWORD = re.compile(r"://[^/\s:@]*:[^/\s@]+@")
+_PLACEHOLDERS = {"password", "changeme", "change-me", "your-password", "your_password", "secretkey", "examplekey"}
+
+
+def _is_secret_value(name: str, value: str) -> bool:
+    if len(value) < 6 or value.lower() in _PLACEHOLDERS:
+        return False
+    if _URL_PASSWORD.search(value):
+        return True
+    words = [w for w in re.split(r"[_.\-]+", name.upper()) if w]
+    return bool(words) and words[-1] not in _SETTING_WORDS and any(w in _SECRET_WORDS for w in words)
 
 
 def _match(name: str, globs) -> bool:
@@ -80,8 +94,8 @@ class Redactor:
         if stamp != self._stamp:
             values = {os.environ.get(k, "") for k in KEY_NAMES}
             for p in files:
-                values.update(v for k, v in parse_env_file(p).items() if _SECRET_NAME.search(k))
-            self._values = sorted((v for v in values if len(v) >= 8), key=len, reverse=True)
+                values.update(v for k, v in parse_env_file(p).items() if _is_secret_value(k, v))
+            self._values = sorted((v for v in values if len(v) >= 6), key=len, reverse=True)
             self._stamp = stamp
         return self._values
 

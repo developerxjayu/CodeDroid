@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import shlex
+import re
 import shutil
 from pathlib import Path
 
@@ -32,7 +33,17 @@ def git_status(ctx, a):
 def git_diff(ctx, a):
     target = f" -- {shlex.quote(a['path'])}" if a.get("path") else ""
     staged = " --staged" if a.get("staged") else ""
-    return _git(ctx, f"diff{staged}{target}")
+    return _hide_secret_diffs(_git(ctx, f"diff{staged}{target}"))
+
+
+def _hide_secret_diffs(out: str) -> str:
+    """Drop the hunks of credential files: their unchanged lines would be sent to the provider."""
+    parts = re.split(r"(?m)^(?=diff --git )", out)
+    for i, part in enumerate(parts):
+        m = re.match(r"diff --git a/(.*?) b/(.*)", part)
+        if m and any(is_env_file(Path(f)) or is_secret_file(Path(f)) for f in m.groups()):
+            parts[i] = f"{m.group(0)}\n(diff not shown: credential file)\n"
+    return "".join(parts)
 
 
 def git_log(ctx, a):
@@ -50,7 +61,7 @@ def git_commit(ctx, a):
     staged = _git(ctx, "diff --cached --name-only --diff-filter=ACMR")
     secret = [f for f in staged.splitlines() if is_env_file(Path(f)) or is_secret_file(Path(f))]
     for f in secret:
-        _git(ctx, f"rm --cached -q -- {shlex.quote(f)}")
+        _git(ctx, f"reset -q -- {shlex.quote(f)}")
     out = _git(ctx, f"-c user.name=CodeDroid -c user.email=codedroid@localhost commit -m {shlex.quote(msg)}")
     if secret:
         out += f"\nLeft out of the commit (credentials): {', '.join(secret)}. Add them to .gitignore."

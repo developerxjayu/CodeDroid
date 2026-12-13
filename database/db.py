@@ -88,6 +88,7 @@ class Database:
         self.init()
 
     # Columns added after 1.0.0; old databases gain them in place, existing rows are untouched.
+    MAX_RUNS = 5000
     ADDED_COLUMNS = (("messages", "extra", "TEXT"), ("tasks", "detail", "TEXT"), ("tasks", "note", "TEXT"))
 
     def init(self) -> None:
@@ -238,6 +239,8 @@ class Database:
         self._exec("INSERT INTO agent_runs(session_id,step,kind,name,input,output,ok,created_at) "
                    "VALUES(?,?,?,?,?,?,?,?)",
                    (session_id, step, kind, name, inp[:4000], (output or "")[:8000], int(ok), time.time()))
+        # The tool log is for /history, not memory: cap it so the database stays small on a phone.
+        self._exec("DELETE FROM agent_runs WHERE id <= (SELECT MAX(id) FROM agent_runs) - ?", (self.MAX_RUNS,))
 
     def list_runs(self, session_id: int, limit: int = 100) -> list[dict]:
         return self._all("SELECT * FROM agent_runs WHERE session_id=? ORDER BY id DESC LIMIT ?",

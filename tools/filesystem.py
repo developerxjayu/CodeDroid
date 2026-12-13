@@ -47,6 +47,13 @@ def file_digest(full) -> str:
     return h.hexdigest()[:16]
 
 
+def _shown_diff(full, diff: str) -> str:
+    """The diff the model gets back. Credential files would leak their unchanged lines through it."""
+    if is_env_file(full) or is_secret_file(full):
+        return "(diff not shown: credential file)"
+    return diff
+
+
 def read_file(ctx: ToolContext, a: dict) -> str:
     full = ctx.resolve(a["path"])
     if not full.is_file():
@@ -147,7 +154,7 @@ def edit_file(ctx: ToolContext, a: dict) -> str:
         raise ToolError("User declined the file change.")
     bak = ctx.backup(full)
     full.write_bytes(updated.encode("utf-8"))
-    return f"Edited {ctx.rel(full)} ({count if replace_all else 1} replacement(s)); backup: {bak.name if bak else 'none'}\n{diff}"
+    return f"Edited {ctx.rel(full)} ({count if replace_all else 1} replacement(s)); backup: {bak.name if bak else 'none'}\n{_shown_diff(full, diff)}"
 
 
 def list_dir(ctx: ToolContext, a: dict) -> str:

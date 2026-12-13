@@ -5,6 +5,8 @@ Layout of every top-level screen, top to bottom:
 """
 from __future__ import annotations
 
+from typing import Union
+
 import sys
 import time
 
@@ -27,7 +29,7 @@ from .blocks import Block, block_lines, blocks_pt, blocks_rich, toggle_all
 from .theme import (ACTIVE_BG, BLUE, CYAN, DIM, EDGE, GREEN, GREY, MAGENTA, PT_STYLE, RED, RICH_THEME, WHITE,
                     YELLOW, banner_art, gradient)
 
-Option = str | tuple  # label or (label, hint)
+Option = Union[str, tuple]  # label or (label, hint); "|" here fails on Python 3.9
 MAX_WIDTH = 140
 RICH_STYLE = {"b": EDGE, "c": WHITE, "a": f"bold #000000 on {ACTIVE_BG}", "t": f"bold {WHITE}", "h": DIM,
               "d": DIM, "e": f"#3a3a3a on {ACTIVE_BG}"}

@@ -402,3 +402,142 @@ def test_live_check_script_reports_without_keys(monkeypatch, capsys, writes, ver
     assert live_check.check("nvidia", "fake") is writes
     out = capsys.readouterr().out
     assert f"verdict: {verdict}" in out and key not in out
+
+
+def test_history_search_is_offered_only_after_trimming_and_finds_old_facts(env):
+    mem = SessionMemory(env.db, env.sid)
+    mem.add("user", "the deploy password hint is in notes: banana-42")
+    for _ in range(30):
+        mem.add("assistant", "filler " * 500)
+        mem.add("user", "more")
+    agent, prov = env.make([tool_block("search_history", query="banana"), "Found it."], context_tokens=4000)
+    agent.run("what was that hint?")
+    assert "- search_history" in prov.requests[0][0]["content"]
+    assert "banana-42" in prov.requests[1][-1]["content"]
+    fresh = env.db.create_session(env.db.get_session(env.sid)["project_id"], "n", "m")
+    agent, prov = env.make(["Hi"])
+    agent.memory.session_id = agent.session_id = fresh
+    agent.run("hi")
+    assert "- search_history" not in prov.requests[0][0]["content"] and "- git_log" not in prov.requests[0][0]["content"]
+
+
+def test_too_many_reply_tokens_is_lowered_and_retried(env):
+    from providers.base import ProviderError
+    agent, prov = env.make([ProviderError("API error (400): max_tokens must be <= 4096"), "Hello!"])
+    assert agent.run("hi").status == "finished" and agent._reply_cap == 4096
+
+
+def test_tool_log_and_backups_are_capped(env, monkeypatch):
+    monkeypatch.setattr(Database, "MAX_RUNS", 3)
+    for i in range(6):
+        env.db.log_run(env.sid, i, "tool", "x", "", "", True)
+    assert len(env.db.list_runs(env.sid)) == 3
+    monkeypatch.setattr(ToolContext, "MAX_BACKUP_BYTES", 30_000)
+    for n in FILES:
+        newest = env.ctx.backup(env.proj / n)
+    kept = list(env.ctx.backup_dir.glob("*.bak"))
+    assert newest in kept and sum(p.stat().st_size for p in kept) <= 30_000
+
+
+# ------------------------------------------------------------ defects found in independent review
+def test_git_commit_keeps_tracked_credential_files(env):
+    reg = default_registry()
+    env.ctx.auto_approve = "all"
+    git = lambda c: reg.execute(env.ctx, "run_command", {"command": f"git -c user.name=t -c user.email=t@t {c}"}).output
+    (env.proj / "config.env").write_text("A=1\nDB_PASS=hunter2hunter2\n")
+    git("init -q")
+    git("add -A")
+    git("commit -qm first")
+    (env.proj / "config.env").write_text("A=2\nDB_PASS=hunter2hunter2\n")
+    assert "hunter2" not in reg.execute(env.ctx, "git_diff", {}).output
+    (env.proj / "relay.js").write_text("changed\n")
+    reg.execute(env.ctx, "git_commit", {"message": "second"})
+    assert "config.env" in git("ls-files") and "config.env" not in git("show --name-status --format= HEAD")
+
+
+def test_editing_env_returns_no_secrets(env):
+    (env.proj / ".env").write_text("DEBUG=0\nPLAIN=topsecretvalue\nMONGO_URI=mongodb://u:s3cretpw@h/db\n")
+    reg = default_registry()
+    out = reg.execute(env.ctx, "edit_file", {"path": ".env", "old": "DEBUG=0", "new": "DEBUG=1"}).output
+    assert "topsecretvalue" not in out and "s3cretpw" not in out
+    env.ctx.auto_approve = "all"
+    assert "s3cretpw" not in reg.execute(env.ctx, "run_command", {"command": "cat .env"}).output
+
+
+def test_ordinary_words_are_not_redacted(env):
+    (env.proj / ".env").write_text("AUTH_METHOD=password\nAUTHOR=somebody\nDB_PASSWORD=changeme\n")
+    (env.proj / "a.py").write_text("password = somebody\n")
+    assert "password = somebody" in default_registry().execute(env.ctx, "read_file", {"path": "a.py"}).output
+
+
+def test_questions_about_code_need_no_changes(env):
+    agent, prov = env.make(["It prints a greeting."])
+    r = agent.run("explain the code in relay.js")
+    assert len(prov.requests) == 1 and r.status == "finished" and not agent.tracker.implementation
+
+
+def test_delete_task_closes_without_recreating_or_testing(env):
+    (env.proj / "old.py").write_text("x\n")
+    plan = json.dumps([{"task": "delete old.py", "files": ["old.py"]}])
+    agent, _ = env.make([plan, tool_block("delete_path", path="old.py"), tool_block("finish", summary="gone")],
+                        planning=True)
+    r = agent.run("delete old.py")
+    assert r.outcome == "done" and r.tasks_done == 1
+
+
+@pytest.mark.parametrize("cmd", ["rm -rf build", "cp a.py test.py", "chmod +x app.py", "node --version",
+                                 "npm install left-pad", "mkdir test"])
+def test_commands_that_test_nothing_are_not_verification(cmd):
+    assert classify("run_command", {"command": cmd}, {"app.py", "a.py"}) != "verify"
+
+
+@pytest.mark.parametrize("cmd", ["python3 app.py", "npm test", "npm run build", "make", "./run.sh", "gcc a.c"])
+def test_real_runs_are_verification(cmd):
+    assert classify("run_command", {"command": cmd}) == "verify"
+
+
+def test_latest_results_survive_a_trailing_note(db):
+    sid = db.create_session(None, "n", "m")
+    mem = SessionMemory(db, sid)
+    mem.add("user", "go")
+    calls = [{"id": str(i), "name": "read_file", "args": {}} for i in range(6)]
+    mem.add("assistant", "", tool_calls=calls)
+    for c in calls:
+        mem.add("tool", "L" * 9000, tool_call_id=c["id"], name="read_file", meta={"tool_result": True})
+    mem.add("user", "advice", meta={"nudge": True})
+    ctx = mem.context(budget_tokens=5000)
+    results = [m["content"] for m in ctx if m["role"] == "tool"]
+    assert len(results) == 6 and results[0] == "L" * 9000 and ctx[-1]["content"] == "advice"
+
+
+def test_only_a_real_no_tools_error_disables_native_calling():
+    from providers.base import ProviderError
+    check = lambda msg: NvidiaProvider("k").check_response(FakeResp(400, {"error": {"message": msg}}))
+    for msg in ('"auto" tool choice requires --enable-auto-tool-choice', "This model does not support tool use",
+                "Function calling is not enabled for models/x"):
+        with pytest.raises(ToolsUnsupportedError):
+            check(msg)
+    for msg in ("Function call is missing a thought_signature in functionCall parts.",
+                "messages with role 'tool' must be a response to a preceding message with 'tool_calls'"):
+        with pytest.raises(ProviderError) as e:
+            check(msg)
+        assert not isinstance(e.value, ToolsUnsupportedError)
+
+
+def test_cancel_keeps_results_of_commands_that_ran(env):
+    agent, _ = env.make([tool_block("list_dir") + "\n" + tool_block("read_file", path="relay.js")])
+    real = agent.executor.run
+
+    def run(c):
+        if c.name == "read_file":
+            raise KeyboardInterrupt
+        return real(c)
+
+    agent.executor.run = run
+    assert agent.run("look around").status == "cancelled"
+    assert any("Tool `list_dir` result" in m["content"] for m in agent.memory.all())
+
+
+def test_omitted_history_marker_is_never_written(env):
+    from tools.security import OMITTED
+    assert not default_registry().execute(env.ctx, "write_file", {"path": "n.py", "content": "a " + OMITTED}).ok

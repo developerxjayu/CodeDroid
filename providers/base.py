@@ -30,6 +30,11 @@ class Reasoning(str):
     """A streamed chunk of the model's reasoning ("thinking"), as opposed to its answer."""
 
 
+# Only an explicit "this model cannot do tools" counts; a complaint about our history must surface as an error.
+_NO_TOOLS = re.compile(r"(tool|function.?call)[^.]{0,60}(not (supported|enabled|available)|unsupported|requires --)|"
+                       r"(does not|doesn't|not) support[^.]{0,40}(tool|function)|unsupported[^.]{0,30}(tool|function)")
+
+
 class Reply(str):
     """The answer text, plus any native tool calls and why the model stopped.
 
@@ -246,8 +251,7 @@ class Provider(ABC):
         if code in (400, 413, 422) and re.search(r"context.{0,20}(length|window)|maximum context|too many tokens|"
                                                  r"token count.*exceeds|input.*too long|reduce the length", low):
             raise ContextLengthError(f"Request too long ({code}): {detail}")
-        if code in (400, 404, 422, 501) and re.search(r"\btools?\b|tool.?(choice|call|use)|function.?call|"
-                                                      r"function.?declaration", low):
+        if code in (400, 404, 422, 501) and _NO_TOOLS.search(low):
             raise ToolsUnsupportedError(f"Tool calling rejected ({code}): {detail}")
         if code == 404:
             detail += " (the model may be retired or unavailable to your key; pick another with /model)"

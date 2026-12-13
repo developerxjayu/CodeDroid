@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import re
 
+from tools.security import OMITTED
+
 # Context windows by model name (tokens). First match wins; unknown models get a careful default.
 _WINDOWS = [
     (r"gemini", 1_000_000), (r"llama-3\.[123]|llama-4", 128_000), (r"nemotron", 128_000),
@@ -81,13 +83,13 @@ def _shrink_calls(m: dict) -> dict:
     if calls:
         slim = []
         for c in calls:
-            args = {k: (v[:200] + " ...[already applied]" if isinstance(v, str) and len(v) > 600 else v)
+            args = {k: (v[:200] + " " + OMITTED if isinstance(v, str) and len(v) > 600 else v)
                     for k, v in c.get("args", {}).items()}
             slim.append(dict(c, args=args))
         return dict(m, tool_calls=slim)
     content = m.get("content") or ""
     if m["role"] == "assistant" and len(content) > 1200 and "```" in content:
-        return dict(m, content=content[:400] + "\n...[older tool call body omitted; already applied]...\n" + content[-200:])
+        return dict(m, content=content[:400] + f"\n{OMITTED}\n" + content[-200:])
     return m
 
 
@@ -115,7 +117,9 @@ class ContextManager:
             return m["role"] == "user" and not _is_result(m) and not (m.get("meta") or {}).get("nudge")
 
         requests = [i for i, g in enumerate(groups) if is_request(g)]
-        pinned = {0, len(groups) - 1} | ({requests[-1]} if requests else set())
+        acted = [i for i, g in enumerate(groups) if g[0]["role"] == "assistant"]
+        latest = acted[-1] if acted else len(groups) - 1          # newest reply, its results, and anything after
+        pinned = {0, *range(latest, len(groups))} | ({requests[-1]} if requests else set())
         dropped = set()
         for i in range(1, len(groups)):
             if total <= self.budget:
@@ -126,7 +130,17 @@ class ContextManager:
         kept = [g for i, g in enumerate(groups) if i not in dropped]
         # 3) A single unit larger than the budget still has to be shortened.
         if total > self.budget and len(kept) > 1:
-            kept[-1] = [_stub(m) if _is_result(m) and i < len(kept[-1]) - 1 else m for i, m in enumerate(kept[-1])]
+            j = next((i for i in range(len(kept) - 1, -1, -1) if len(kept[i]) > 1), None)
+            if j is not None:            # keep as many results whole as fit; shorten from the end, never the first
+                group = list(kept[j])
+                for i in range(len(group) - 1, 1, -1):
+                    if total <= self.budget:
+                        break
+                    if _is_result(group[i]):
+                        slim = _stub(group[i])
+                        total -= message_tokens(group[i]) - message_tokens(slim)
+                        group[i] = slim
+                kept[j] = group
         out = [m for g in kept for m in g]
         if dropped:
             note = "[Earlier conversation was trimmed to fit the context window.]"

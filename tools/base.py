@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from .security import REDACTED, Redactor, is_env_file
+from .security import OMITTED, REDACTED, Redactor, is_env_file
 
 MAX_OUTPUT = 12000  # characters of tool output handed back to the model
 
@@ -57,6 +57,7 @@ class ToolContext:
     log_dir: Path | None = None             # where background-process logs live
     last_meta: dict | None = None           # set by a tool to describe its result
     in_context: Callable[[dict], bool] | None = None   # "is this file section still visible to the model?"
+    history: Callable[[], list[str]] | None = None     # earlier messages of this session, oldest first
     _redactor: Redactor | None = None
 
     def redact(self, text: str) -> str:
@@ -109,7 +110,27 @@ class ToolContext:
             dest = self.backup_dir / f"{stamp}-{n}-{name}.bak"
             n += 1
         shutil.copy2(full, dest)
+        self._prune_backups(keep=dest)
         return dest
+
+    MAX_BACKUP_BYTES = 200_000_000
+
+    def _prune_backups(self, keep: Path) -> None:
+        """Drop the oldest file backups once they pass the size cap (deleted-folder copies are never touched)."""
+        files = []
+        for p in self.backup_dir.glob("*.bak"):
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            files.append((p.name, st.st_size, p))            # names start with the time the copy was made
+        total = sum(f[1] for f in files)
+        for _, size, p in sorted(files):
+            if total <= self.MAX_BACKUP_BYTES:
+                break
+            if p != keep:
+                p.unlink(missing_ok=True)
+                total -= size
 
 
 def make_diff(old: str, new: str, name: str, context: int = 3, max_lines: int = 200) -> str:
@@ -171,17 +192,17 @@ class ToolRegistry:
     def names(self) -> list[str]:
         return sorted(self._tools)
 
-    def specs(self) -> list[dict]:
-        return [t.spec() for _, t in sorted(self._tools.items())]
+    def specs(self, hidden: set | frozenset = frozenset()) -> list[dict]:
+        return [t.spec() for n, t in sorted(self._tools.items()) if n not in hidden]
 
     @staticmethod
-    def _holds_placeholder(ctx: ToolContext, path) -> bool:
+    def _file_holds(ctx: ToolContext, path, marker: str) -> bool:
         """Source code that really contains the placeholder text (like CodeDroid's own) stays editable."""
         if not path:
             return False
         try:
             full = ctx.resolve(str(path))
-            return not is_env_file(full) and REDACTED.encode() in full.read_bytes()
+            return not is_env_file(full) and marker.encode() in full.read_bytes()
         except (OSError, ToolError):
             return False
 
@@ -212,8 +233,8 @@ class ToolRegistry:
                 raise ToolError(f"Argument '{name}' must be {kind}, got {value!r}") from None
         return out
 
-    def describe(self) -> str:
-        return "\n".join(t.doc() for _, t in sorted(self._tools.items()))
+    def describe(self, hidden: set | frozenset = frozenset()) -> str:
+        return "\n".join(t.doc() for n, t in sorted(self._tools.items()) if n not in hidden)
 
     def execute(self, ctx: ToolContext, name: str, args: dict) -> ToolResult:
         tool = self._tools.get(name)
@@ -224,8 +245,12 @@ class ToolRegistry:
         ctx.last_meta = None
         try:
             args = self.validate(tool, args)
+            if (any(OMITTED in v for v in args.values() if isinstance(v, str))
+                    and not self._file_holds(ctx, args.get("path"), OMITTED)):
+                raise ToolError("Refused: the arguments contain shortened history text, not the real content. "
+                                "Read the file and send the full text.")
             if (any(REDACTED in v for v in args.values() if isinstance(v, str))
-                    and not self._holds_placeholder(ctx, args.get("path"))):
+                    and not self._file_holds(ctx, args.get("path"), REDACTED)):
                 raise ToolError(f"Refused: the arguments contain the {REDACTED} placeholder. That is a masked "
                                 "secret, not real content; writing it would destroy the original value.")
             out = tool.func(ctx, args)
@@ -239,9 +264,9 @@ class ToolRegistry:
 
 
 def default_registry() -> ToolRegistry:
-    from . import filesystem, git, processes, project, terminal, testing, web
+    from . import filesystem, git, history, processes, project, terminal, testing, web
     reg = ToolRegistry()
-    for mod in (filesystem, terminal, processes, git, testing, web, project):
+    for mod in (filesystem, terminal, processes, git, testing, web, project, history):
         for t in mod.TOOLS:
             reg.register(t)
     return reg
