@@ -407,6 +407,8 @@ class Agent:
         for t in self.db.list_tasks(self.session_id):
             if t["status"] == "done":
                 done.append(dict(json.loads(t["detail"] or "{}"), title=t["title"], status="done"))
+        for t in new:
+            t.pop("depends_on", None)       # its numbers referred to the list before finished tasks were added
         items = done + new
         self.task_ids = self.db.replace_tasks(self.session_id, self.project_id, items)
         self.emit("plan", {"tasks": [t["title"] for t in items]})
@@ -447,6 +449,11 @@ class Agent:
         missing = self._missing_files(task)
         if missing:
             return f"task_done rejected: expected file(s) do not exist: {', '.join(missing)}"
+        tasks = self.db.list_tasks(self.session_id)
+        needs = (json.loads(task["detail"]) if task.get("detail") else {}).get("depends_on") or []
+        waiting = [n for n in needs if 1 <= n <= len(tasks) and n != index and tasks[n - 1]["status"] != "done"]
+        if waiting:
+            return f"task_done rejected: this subtask depends on unfinished subtask(s) {waiting}."
         self._set_task(index, "done")
         return "task_done: OK"
 

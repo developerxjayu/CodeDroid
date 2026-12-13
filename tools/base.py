@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from .security import REDACTED, Redactor
+from .security import REDACTED, Redactor, is_env_file
 
 MAX_OUTPUT = 12000  # characters of tool output handed back to the model
 
@@ -175,6 +175,17 @@ class ToolRegistry:
         return [t.spec() for _, t in sorted(self._tools.items())]
 
     @staticmethod
+    def _holds_placeholder(ctx: ToolContext, path) -> bool:
+        """Source code that really contains the placeholder text (like CodeDroid's own) stays editable."""
+        if not path:
+            return False
+        try:
+            full = ctx.resolve(str(path))
+            return not is_env_file(full) and REDACTED.encode() in full.read_bytes()
+        except (OSError, ToolError):
+            return False
+
+    @staticmethod
     def validate(tool: Tool, args: dict) -> dict:
         """Check required arguments and coerce the types models commonly get wrong ("5", "false")."""
         schema = tool.schema()
@@ -213,7 +224,8 @@ class ToolRegistry:
         ctx.last_meta = None
         try:
             args = self.validate(tool, args)
-            if any(REDACTED in v for v in args.values() if isinstance(v, str)):
+            if (any(REDACTED in v for v in args.values() if isinstance(v, str))
+                    and not self._holds_placeholder(ctx, args.get("path"))):
                 raise ToolError(f"Refused: the arguments contain the {REDACTED} placeholder. That is a masked "
                                 "secret, not real content; writing it would destroy the original value.")
             out = tool.func(ctx, args)

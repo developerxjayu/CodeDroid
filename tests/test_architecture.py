@@ -365,3 +365,40 @@ def test_old_database_is_migrated_in_place(tmp_path):
     assert db.get_messages(1)[0]["content"] == "kept" and db.get_messages(1)[0]["extra"] is None
     db.close()
     Database(path).close()                       # running the migration twice is harmless
+
+
+def test_task_done_respects_dependencies(env):
+    plan = json.dumps([{"task": "a"}, {"task": "b", "depends_on": [1]}])
+    agent, prov = env.make([plan, tool_block("list_dir"), tool_block("task_done", index=2),
+                            tool_block("finish", status="partial", summary="p")], planning=True)
+    agent.run("create things")
+    assert "depends on unfinished" in prov.requests[-1][-1]["content"]
+
+
+def test_source_that_contains_the_placeholder_stays_editable(env):
+    (env.proj / "s.py").write_text(f"MARK = '{REDACTED}'\nX = 1\n")
+    reg = default_registry()
+    assert reg.execute(env.ctx, "edit_file", {"path": "s.py", "old": f"'{REDACTED}'", "new": f"'{REDACTED}' "}).ok
+    assert not reg.execute(env.ctx, "write_file", {"path": "new.py", "content": REDACTED}).ok
+
+
+@pytest.mark.parametrize("writes, verdict", [(True, "PASS"), (False, "FAIL")])
+def test_live_check_script_reports_without_keys(monkeypatch, capsys, writes, verdict):
+    from scripts import live_check
+    key = "nvapi-" + "k" * 30
+    body = "import './relay.js'; import './audio.js'; import './session.js'; // start\n"
+    replies = ['["make app"]'] + ([tool_block("write_file", path="app.js", content=body),
+                                   tool_block("finish", summary=key)] if writes
+                                  else [tool_block("finish", status="blocked", summary=key)])
+
+    class Fake(ScriptedProvider):
+        key_env = "NVIDIA_API_KEY"
+
+        def __init__(self, k):
+            super().__init__(replies)
+
+    monkeypatch.setitem(live_check.PROVIDER_CLASSES, "nvidia", Fake)
+    monkeypatch.setenv("NVIDIA_API_KEY", key)
+    assert live_check.check("nvidia", "fake") is writes
+    out = capsys.readouterr().out
+    assert f"verdict: {verdict}" in out and key not in out

@@ -159,6 +159,9 @@ blocks for other models, or when the endpoint rejects tools (remembered per mode
 
 Existing databases gain the new columns automatically; no data is rewritten.
 
+**Live check:** `python scripts/live_check.py` runs a small real task against each provider you have a key for,
+in a throwaway folder, and prints a report without keys. Add `nvidia` or `gemini`, and `--model <id>`, to narrow it.
+
 ## Troubleshooting
 - *"X_API_KEY is not set"* → add the key (Settings → API keys).
 - Colours/animations off → Settings → `ui.animations`, or `python codedroid.py --no-anim`.
